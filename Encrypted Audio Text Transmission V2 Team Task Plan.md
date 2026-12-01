@@ -23,7 +23,7 @@ Extend `common.py` with the shared pieces every role needs, the same way v1 agre
 - **Negotiable parameter set**: the enumerated symbol rates, tone pairs (including a near-ultrasonic one), and FEC strength levels a session can negotiate to, plus the fixed safe baseline the handshake and probe run at before negotiation completes. Proposed by Role 2.
 - **Backward-compatibility call**: whether v2 keeps a "classic" mode (today's fixed 2000/3000 Hz, no FEC, static key) for detector comparison and the simplest demo fallback, or fully supersedes v1.
 
-## Role 1: Crypto & Key Exchange
+## Gavin: Crypto & Key Exchange
 
 *(continuation of the `crypto.py`/`keygen.py`/`send.py` area)*
 
@@ -36,7 +36,7 @@ Extend `common.py` with the shared pieces every role needs, the same way v1 agre
 
 **Depends on:** the frame-type field and turn-taking model from Role 3 (stub them until they land); runs at Role 2's fixed safe baseline, before any rate negotiation.
 
-## Role 2: PHY & Coding — FEC, Interleaving, Adaptive Modulation
+## Julia: PHY & Coding — FEC, Interleaving, Adaptive Modulation
 
 *(continuation of the `modem.py`/`demod.py` area)*
 
@@ -48,7 +48,7 @@ Extend `common.py` with the shared pieces every role needs, the same way v1 agre
 
 **Depends on:** Role 3 for the reverse message carrying the probe report and the agreed frame-type byte for probe/negotiation messages.
 
-## Role 3: Transport — Fragmentation, Reassembly, Reverse Channel, ARQ
+## Jacob: Transport — Fragmentation, Reassembly, Reverse Channel, ARQ
 
 *(the biggest architectural change: v1's tools are one-shot and one-directional)*
 
@@ -61,7 +61,7 @@ Extend `common.py` with the shared pieces every role needs, the same way v1 agre
 
 **Depends on:** nothing to start (fragmentation/reassembly and the frame-type field can be built and tested standalone); the full ARQ loop needs Role 2's modem/demod stable enough to test against.
 
-## Role 4: Detection & Evaluation
+## Brett: Detection & Evaluation
 
 *(the proposal's security-motivation paragraph plus its entire evaluation section)*
 
