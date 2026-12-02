@@ -9,6 +9,8 @@ receive.py: mic / WAV → demodulate → deframe → decrypt → print
 
 The full design, interfaces and task split are in [`Encrypted Audio Text Transmission Team Task Plan.md`](Encrypted%20Audio%20Text%20Transmission%20Team%20Task%20Plan.md).
 
+**V2 is in progress** — the one-shot text channel above is now "classic mode", and a transport layer adds **encrypted file transfer with loss recovery** (fragmentation, reassembly, selective-repeat ARQ over a reverse audio channel). See the [V2 plan](Encrypted%20Audio%20Text%20Transmission%20V2%20Team%20Task%20Plan.md) and [V2: encrypted file transfer](#v2-encrypted-file-transfer-fragmentation--arq) below. **If you are a teammate about to start V2 work, read [Heads-up for teammates](#heads-up-for-teammates-v2-transport) first** — some shared pieces (`common.py`, a new `aead.py`) now exist that your role builds against.
+
 ## Install
 
 Python 3.10 or newer.
@@ -57,6 +59,44 @@ python receive.py --key key.bin --from-wav msg.wav                  # decode a W
 | `[discarded: corrupted header]` | Bad header CRC or a length outside 28..512 |
 | `[discarded: failed authentication]` | Wrong key, or the message was altered in transit |
 
+## V2: encrypted file transfer (fragmentation + ARQ)
+
+V2 moves **arbitrary binary data** (files, images — not just ≤484-byte text) over the same link. The data is split into numbered fragments, each its own authenticated frame riding the unchanged V1 stack; the receiver reassembles them in any order and, over a reverse audio channel, acknowledges what it got so the sender resends **only the missing fragments** (selective repeat).
+
+```
+sendfile.py:  file → fragment → aead encrypt → frame → modulate ──► …listen for ACK/NAK, resend missing
+recvfile.py:  mic → demodulate → deframe → aead decrypt → reassemble → file ──► …send ACK/NAK
+```
+
+**Self-test (no hardware).** Run a whole transfer through the real FSK modem in-process to check the pipeline end to end:
+
+```bash
+python sendfile.py photo.png --key key.bin --self-test received.png            # must match the input
+python sendfile.py photo.png --key key.bin --self-test received.png --loss 0.3 # drop 30% per burst; ARQ recovers it
+```
+
+**Live (over the air).** Role-symmetric CLIs — each side both transmits and listens on the reverse channel:
+
+```bash
+python recvfile.py --key key.bin --out photo.png [--device N]   # start the receiver first
+python sendfile.py photo.png --key key.bin [--device N]         # then send
+```
+
+> **Live over-the-air transfer is experimental and not yet validated** (milestone M4 — needs two machines, mic + speaker, and integrates with Role 2's FEC and Role 1's PAKE session key). The transport layer itself (fragmentation, reassembly, ARQ, the reverse channel) is fully covered hardware-free by `tests/test_transport.py`. Each fragment carries up to **475 payload bytes**; a single session handles files up to ~1.75 MB (larger files need windowed ARQ, not yet built).
+
+## Heads-up for teammates (V2 transport)
+
+Role 3 (transport) has landed the Step 0 **frame-type field + fragment header** and the transport layer. Before you start your V2 work:
+
+- **`common.py` has new, purely additive constants** — a `FrameType` enum, the transport-header sizes, `FRAGMENT_PAYLOAD_BYTES`, `MAX_FRAGMENTS`, the ARQ tuning values, and `TransportError`/`ReassemblyError`. **Nothing V1 changed.** Import the new names; never copy a number into your own file.
+- **The frame-type field (`common.FrameType`) reserves values for everyone:**
+  - **Role 1 (Gavin):** send PAKE handshake messages as `CONTROL_HANDSHAKE` frames.
+  - **Role 2 (Julia):** use `CONTROL_PROBE` / `CONTROL_PROBE_REPLY` for the channel probe.
+  - These values are *proposed* — if you want them changed, say so at Step 0 and change them in this one place **before** you build against them.
+- **Binary crypto is in a new `aead.py`, not `crypto.py`.** `encrypt_bytes` / `decrypt_bytes` are the bytes-in/out AES-256-GCM used per fragment. **Role 1: keep editing `crypto.py` freely** for PAKE/HKDF — transport does not touch it, so no merge conflict. Once you derive a session key it flows into both `aead` and `crypto` as the `key: bytes` argument; nothing else changes. We can fold `aead.py` into `crypto.py` after both branches merge if you'd prefer one home.
+- **Confirm the fragment budget, Role 2:** a fragment carries ≤ 475 payload bytes (`MAX_PLAINTEXT` 484 − the 9-byte transport header). FEC sits *between framing and modulation*, so it shouldn't shrink this byte budget — but confirm before relying on it, since the fragment header is "confirmed by Role 2 once FEC overhead is accounted for" per the plan.
+- **New files only — no collisions with your work:** `transport.py`, `aead.py`, `sendfile.py`, `recvfile.py`, `tests/test_transport.py`. V1 `send.py` / `receive.py` (classic mode) are untouched, so Role 1's handshake edits to them won't conflict. Classic mode stays available for Role 4's detector comparison and the simplest demo.
+
 ## Agreed constants (`common.py`)
 
 | Constant | Value |
@@ -70,6 +110,18 @@ python receive.py --key key.bin --from-wav msg.wav                  # decode a W
 | Body | nonce (12) + ciphertext + GCM tag (16); 28..512 bytes; length field authenticated as GCM `aad` |
 
 The message `hi` gives a 34-byte frame, about 3 s of tones; a 100-character message takes about 11 s.
+
+### V2 transport (`common.py`, additive — Role 3)
+
+| Constant | Value | Why |
+| --- | --- | --- |
+| `FrameType` | `CONTROL_PROBE=0`, `CONTROL_PROBE_REPLY=1`, `CONTROL_HANDSHAKE=2`, `CONTROL_ACK=3`, `CONTROL_NAK=4`, `DATA_FRAGMENT=5` | First byte of the (encrypted) transport payload; routes a frame to the right handler |
+| Transport header | `TYPE(1) + MSG_ID(4) + FRAG_INDEX(2) + FRAG_TOTAL(2)` = 9 bytes | Carried *inside* the encrypted fragment, so it is authenticated and hidden from the detector |
+| `FRAGMENT_PAYLOAD_BYTES` | 475 | `MAX_PLAINTEXT` (484) − the 9-byte transport header |
+| `MAX_FRAGMENTS` | 3768 | Bounded so one NAK's missing-fragment bitmap fits a single frame (~1.75 MB per session) |
+| ARQ | `ARQ_MAX_ROUNDS=8`, `ACK_TIMEOUT_SECONDS=5.0`, `TURN_GAP_SECONDS=0.5` | Retransmit-round cap and half-duplex turn-taking timing |
+
+Fragment body = `aead.encrypt_bytes( FrameType + MSG_ID + FRAG_INDEX + FRAG_TOTAL + PAYLOAD )`, then the V1 `frame()` and `modulate()` wrap it unchanged. Control frames (ACK/NAK) reuse the same envelope: the header already carries `MSG_ID` and `FRAG_TOTAL`, so an ACK needs no payload and a NAK carries only a missing-fragment bitmap.
 
 ## `reference.wav`
 
