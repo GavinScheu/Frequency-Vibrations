@@ -18,7 +18,13 @@ Interfaces:
 
 Every failure a receiver can hit is one of DemodulationError, FramingError,
 or DecryptionError, so receive.py catches exactly those three.
+
+V2 adds a transport layer (fragmentation, reassembly, reverse-channel ARQ) on
+top of the unchanged V1 PHY; its shared pieces (the frame-type field and the
+fragment header) are defined at the end of this file and owned by Role 3.
 """
+
+from enum import IntEnum
 
 # Audio / modem
 SAMPLE_RATE = 48000             # Hz; switch everyone to 44100 if a device refuses 48k
@@ -63,3 +69,59 @@ class FramingError(Exception):
 
 class DemodulationError(Exception):
     """No preamble found, or the recording ended before the frame did."""
+
+
+# ===========================================================================
+# V2 transport (Role 3 / Jacob): frame-type field + fragment header
+# ---------------------------------------------------------------------------
+# Step 0 of the V2 plan. Additive: nothing above this line changes, so every V1
+# constant, class and test is untouched. Roles 1 (crypto/PAKE control messages)
+# and 2 (probe/negotiation messages) build against FrameType, so it lands first.
+# ===========================================================================
+
+
+class FrameType(IntEnum):
+    """The kind of message a frame carries, stored as the first byte of the
+    (encrypted) transport payload. Control values are reserved now so Roles 1
+    and 2 can build against them; this phase uses only ACK, NAK and
+    DATA_FRAGMENT."""
+
+    CONTROL_PROBE = 0           # Role 2: channel probe (SNR/noise sounding)
+    CONTROL_PROBE_REPLY = 1     # Role 2: probe measurement reported back
+    CONTROL_HANDSHAKE = 2       # Role 1: PAKE handshake message
+    CONTROL_ACK = 3             # Role 3: receiver has every fragment
+    CONTROL_NAK = 4             # Role 3: receiver is missing some fragments
+    DATA_FRAGMENT = 5           # Role 3: one numbered fragment of a message
+
+
+# Transport header, carried *inside* the encrypted fragment body so it is both
+# authenticated and hidden from the detector:
+#     TYPE(1) | MSG_ID(4) | FRAG_INDEX(2) | FRAG_TOTAL(2) | PAYLOAD
+TYPE_BYTES = 1                  # a FrameType value
+MSG_ID_BYTES = 4                # identifies one message/file within a session
+FRAG_INDEX_BYTES = 2            # this fragment's position, 0-based, big-endian
+FRAG_TOTAL_BYTES = 2            # total fragments in the message, big-endian
+TRANSPORT_HEADER_BYTES = TYPE_BYTES + MSG_ID_BYTES + FRAG_INDEX_BYTES + FRAG_TOTAL_BYTES  # 9
+
+# Largest file-data chunk that still fits one frame once the transport header is
+# prepended to the plaintext that AEAD encrypts (MAX_PLAINTEXT caps that plaintext).
+FRAGMENT_PAYLOAD_BYTES = MAX_PLAINTEXT - TRANSPORT_HEADER_BYTES  # 484 - 9 = 475
+
+# A NAK reports missing fragments as a bitmap (one bit per index) behind the
+# 4-byte message id, and the whole NAK must still fit one fragment payload. That
+# bounds how many fragments a single message may have without windowed ARQ.
+NAK_BITMAP_MAX_BYTES = FRAGMENT_PAYLOAD_BYTES - MSG_ID_BYTES  # 471
+MAX_FRAGMENTS = NAK_BITMAP_MAX_BYTES * 8                       # 3768 (~1.75 MB/session)
+
+# Selective-repeat ARQ tuning (local to transport; change by team agreement).
+ARQ_MAX_ROUNDS = 8              # give up after this many retransmit rounds
+ACK_TIMEOUT_SECONDS = 5.0       # a talker waits this long for the reverse reply
+TURN_GAP_SECONDS = 0.5          # silence that hands the turn to the other side
+
+
+class TransportError(Exception):
+    """A fragment/control frame was malformed, or ARQ could not complete."""
+
+
+class ReassemblyError(Exception):
+    """Fragments could not be reassembled (incomplete, or a conflicting total)."""
