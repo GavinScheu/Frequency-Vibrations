@@ -1,6 +1,7 @@
 """Receive a file over the acoustic link with ARQ (Jacob, V2 transport).
 
     python recvfile.py --key key.bin --out photo.png [--device N]   # live (M4/OTA)
+    python recvfile.py --key key.bin --out photo.png --phy auto     # answer the probe first
 
 Role-symmetric with sendfile.py: this side listens for the message's fragments,
 reassembles them in whatever order they arrive, and on each turn transmits an
@@ -19,13 +20,15 @@ import sys
 
 from common import ReassemblyError
 from crypto import key_fingerprint, load_key
+import phy
+import probe
 import transport
 
 CAPTURE_SECONDS = 2.0          # window for one fragment capture
 IDLE_WINDOWS_END_BURST = 2     # this many silent windows means the sender's turn ended
 
 
-def _live_recv(key: bytes, out_path: str, device, verbose=True) -> bool:
+def _live_recv(key: bytes, out_path: str, device, profile=None, verbose=True) -> bool:
     """Listen, reassemble, and drive the reverse channel over real audio. Returns
     True once the file is complete and written. (Experimental: OTA is M4.)"""
     receiver = transport.ArqReceiver(key)
@@ -36,7 +39,7 @@ def _live_recv(key: bytes, out_path: str, device, verbose=True) -> bool:
 
     idle = 0
     while not receiver.complete():
-        frame = transport.record_frame(CAPTURE_SECONDS, device=device)
+        frame = transport.record_frame(CAPTURE_SECONDS, device=device, profile=profile)
         if frame is not None and receiver.offer(frame):
             idle = 0
             if verbose:
@@ -48,7 +51,7 @@ def _live_recv(key: bytes, out_path: str, device, verbose=True) -> bool:
         if idle >= IDLE_WINDOWS_END_BURST and receiver.msg_id is not None:
             reply = receiver.reply()
             if reply is not None:
-                transport.play_frame(reply, device=device)
+                transport.play_frame(reply, device=device, profile=profile)
             idle = 0
 
     try:
@@ -62,7 +65,7 @@ def _live_recv(key: bytes, out_path: str, device, verbose=True) -> bool:
     # Send a final ACK so the sender can stop resending.
     ack = receiver.reply()
     if ack is not None:
-        transport.play_frame(ack, device=device)
+        transport.play_frame(ack, device=device, profile=profile)
     return True
 
 
@@ -71,6 +74,9 @@ def main(argv=None) -> int:
     ap.add_argument("--key", help="path to key file (default: $FV_KEY_PATH)")
     ap.add_argument("--out", required=True, help="path to write the received file to")
     ap.add_argument("--device", type=int, default=None, help="sounddevice input device index")
+    ap.add_argument("--phy", default="classic",
+                    help="PHY profile, matching sendfile.py: classic (default), a profile name, "
+                         "or auto to answer the sender's channel probe")
     args = ap.parse_args(argv)
 
     try:
@@ -81,7 +87,19 @@ def main(argv=None) -> int:
     print(f"key {key_fingerprint(key)}")
 
     try:
-        ok = _live_recv(key, args.out, args.device)
+        if args.phy == "classic":
+            profile = None
+        elif args.phy == "auto":
+            print("[probe] waiting for the sender's channel probe")
+            profile = probe.live_respond(key, device=args.device)
+        else:
+            profile = phy.parse_profile(args.phy)
+        if profile is not None:
+            print(f"phy {phy.profile_name(profile)}")
+        ok = _live_recv(key, args.out, args.device, profile)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         print("\n[stopped]", file=sys.stderr)
         return 1

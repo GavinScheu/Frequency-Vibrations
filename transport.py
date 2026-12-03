@@ -10,6 +10,7 @@ self-authenticating AEAD blob riding the unchanged V1 frame/modem stack:
       -> aead.encrypt_bytes()   nonce + ciphertext + tag   (per fragment)
       -> framing.frame()        length + CRC + body         (reused, unchanged)
       -> modem.modulate()       preamble + sync + FSK       (reused, unchanged)
+         or phy.modulate(profile)  FEC + negotiated tones/rate (V2 PHY, Role 2)
 
 Because every fragment is independently authenticated, a dropped fragment (its
 preamble is lost -> DemodulationError) or a corrupted one (its tag fails ->
@@ -303,59 +304,78 @@ def run_transfer(data, key, forward, reverse, *, msg_id=None, max_rounds=ARQ_MAX
 # --------------------------------------------------------------------------- #
 # Audio carrier (each fragment is its own discrete transmission)               #
 # --------------------------------------------------------------------------- #
-def through_audio(frames: list[bytes]) -> list[bytes]:
+def through_audio(frames: list[bytes], profile=None) -> list[bytes]:
     """A lossless carrier that modulates each frame to FSK and demodulates it back.
 
     Used for in-memory WAV-equivalent loopback. A frame whose signal cannot be
     demodulated is simply not returned (the receiver treats it as missing),
-    matching how a real dropped fragment behaves.
+    matching how a real dropped fragment behaves. ``profile`` None is the V1
+    modem/demod path; a PhyProfile goes through phy (FEC, negotiated tones/rate).
     """
-    import demod
-    import modem
-
     heard = []
     for frame in frames:
         try:
-            heard.append(demod.demodulate(modem.modulate(frame)))
-        except (DemodulationError, FramingError):
+            heard.append(_demodulate(_modulate(frame, profile), profile))
+        except (DemodulationError, FramingError):  # FecError is a FramingError
             pass
     return heard
 
 
-def transfer_loopback(data: bytes, key, *, loss: float = 0.0, seed: int = 0) -> bytes:
+def _modulate(frame: bytes, profile):
+    if profile is None:
+        import modem
+        return modem.modulate(frame)
+    import phy
+    return phy.modulate(frame, profile)
+
+
+def _demodulate(samples, profile) -> bytes:
+    if profile is None:
+        import demod
+        return demod.demodulate(samples)
+    import phy
+    return phy.demodulate(samples, profile)
+
+
+def transfer_loopback(data: bytes, key, *, loss: float = 0.0, seed: int = 0, profile=None) -> bytes:
     """Run a whole transfer through the real FSK modem with no hardware, for CLI
     self-tests and demos. ``loss`` (0..1) drops that fraction of each forward
-    burst so ARQ has to recover; the result must still equal ``data``."""
+    burst so ARQ has to recover; the result must still equal ``data``. ``profile``
+    selects the V2 PHY setting (None = classic V1)."""
+    def carry(frames):
+        return through_audio(frames, profile)
+
     if loss <= 0:
-        return run_transfer(data, key, through_audio, through_audio)
+        return run_transfer(data, key, carry, carry)
 
     import numpy as np
 
     rng = np.random.default_rng(seed)
 
     def lossy_forward(frames):
-        return through_audio([f for f in frames if rng.random() >= loss])
+        return carry([f for f in frames if rng.random() >= loss])
 
-    return run_transfer(data, key, lossy_forward, through_audio)
+    return run_transfer(data, key, lossy_forward, carry)
 
 
 # --------------------------------------------------------------------------- #
 # Live audio turn-taking helpers (over-the-air; validated at M4, needs mic +   #
 # speaker). Each fragment is its own discrete FSK transmission.                #
 # --------------------------------------------------------------------------- #
-def play_frame(frame: bytes, device=None, gap_seconds: float = TURN_GAP_SECONDS) -> None:
+def play_frame(frame: bytes, device=None, gap_seconds: float = TURN_GAP_SECONDS,
+               profile=None) -> None:
     """Modulate one frame and play it, then hold a short silence gap so the far
     end can tell fragments (and turns) apart."""
     import time
 
     import modem
 
-    modem.play(modem.modulate(frame), device=device)
+    modem.play(_modulate(frame, profile), device=device)
     if gap_seconds:
         time.sleep(gap_seconds)
 
 
-def record_frame(seconds: float, device=None) -> bytes | None:
+def record_frame(seconds: float, device=None, profile=None) -> bytes | None:
     """Record a fixed window and demodulate one frame, or None if nothing decodes.
 
     Mirrors listener.record_and_decode's capture, but hands back the raw frame
@@ -363,13 +383,12 @@ def record_frame(seconds: float, device=None) -> bytes | None:
     """
     import sounddevice as sd
 
-    import demod
     from common import SAMPLE_RATE
 
     audio = sd.rec(int(SAMPLE_RATE * seconds), samplerate=SAMPLE_RATE,
                    channels=1, dtype="float32", device=device)
     sd.wait()
     try:
-        return demod.demodulate(audio[:, 0])
+        return _demodulate(audio[:, 0], profile)
     except (DemodulationError, FramingError):
         return None

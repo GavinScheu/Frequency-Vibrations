@@ -21,9 +21,14 @@ or DecryptionError, so receive.py catches exactly those three.
 
 V2 adds a transport layer (fragmentation, reassembly, reverse-channel ARQ) on
 top of the unchanged V1 PHY; its shared pieces (the frame-type field and the
-fragment header) are defined at the end of this file and owned by Role 3.
+fragment header) are defined near the end of this file and owned by Role 3.
+The V2 PHY's negotiable parameter set (tone pairs, symbol rates, FEC levels,
+PhyProfile, BASELINE_PROFILE) follows it and is owned by Role 2:
+    phy.modulate(frame, profile) -> np.ndarray               FEC-encode + FSK at the profile
+    phy.demodulate(samples, profile) -> bytes                corrected frame; raises FecError (a FramingError)
 """
 
+from dataclasses import dataclass
 from enum import IntEnum
 
 # Audio / modem
@@ -125,3 +130,104 @@ class TransportError(Exception):
 
 class ReassemblyError(Exception):
     """Fragments could not be reassembled (incomplete, or a conflicting total)."""
+
+
+# ===========================================================================
+# V2 PHY (Role 2): negotiable parameter set
+# ---------------------------------------------------------------------------
+# Step 0 item "negotiable parameter set". Additive like the transport block
+# above. A session runs at one PhyProfile = tone pair + symbol duration + FEC
+# strength. The handshake and the channel probe always run at BASELINE_PROFILE;
+# the probe then negotiates up. CLASSIC_PROFILE is exactly V1 on the wire.
+#
+# FEC sits between framing and modulation, so it adds air time, not bytes to
+# the frame: FRAGMENT_PAYLOAD_BYTES (475) is unchanged.
+# ===========================================================================
+
+
+class TonePair(IntEnum):
+    AUDIBLE = 0                 # V1's F0/F1
+    NEAR_ULTRASONIC = 1         # quieter to adult ears; same volume rules apply
+
+
+# Every tone completes a whole number of cycles in every symbol duration, and
+# each pair's spacing is a multiple of 1/symbol, so the two tones stay
+# orthogonal at both rates. 17/19 kHz matches detection_eval/bands.py.
+TONE_HZ = {
+    TonePair.AUDIBLE: (F0, F1),
+    TonePair.NEAR_ULTRASONIC: (17000, 19000),
+}
+
+
+class SymbolRate(IntEnum):
+    SLOW = 0                    # 10 ms -> 100 bit/s (V1)
+    FAST = 1                    # 5 ms -> 200 bit/s
+
+
+SYMBOL_RATE_SECONDS = {SymbolRate.SLOW: 0.010, SymbolRate.FAST: 0.005}
+
+
+class FecLevel(IntEnum):
+    NONE = 0                    # no coding (classic mode)
+    LIGHT = 1                   # RS(72,64): 12.5% overhead, fixes 4 bytes per block
+    STRONG = 2                  # RS(48,32): 50% overhead, fixes 8 bytes per block
+
+
+# (data bytes per Reed-Solomon block, parity bytes per block)
+FEC_BLOCK = {
+    FecLevel.NONE: (0, 0),
+    FecLevel.LIGHT: (64, 8),
+    FecLevel.STRONG: (32, 16),
+}
+
+
+@dataclass(frozen=True)
+class PhyProfile:
+    """One negotiated PHY setting. ``code`` packs it into the single byte the
+    probe reply carries: tone_pair << 4 | rate << 2 | fec."""
+
+    tone_pair: TonePair
+    rate: SymbolRate
+    fec: FecLevel
+
+    @property
+    def code(self) -> int:
+        return self.tone_pair << 4 | self.rate << 2 | self.fec
+
+    @classmethod
+    def from_code(cls, code: int) -> "PhyProfile":
+        """Raises ValueError for a byte that names no valid profile."""
+        if not 0 <= code <= 0xFF or code & 0b11000000:
+            raise ValueError(f"bad PHY profile code {code:#x}")
+        return cls(TonePair(code >> 4), SymbolRate(code >> 2 & 0b11), FecLevel(code & 0b11))
+
+    @property
+    def tones(self) -> tuple[int, int]:
+        return TONE_HZ[self.tone_pair]
+
+    @property
+    def symbol_seconds(self) -> float:
+        return SYMBOL_RATE_SECONDS[self.rate]
+
+    @property
+    def samples_per_symbol(self) -> int:
+        return round(SAMPLE_RATE * self.symbol_seconds)
+
+    @property
+    def bit_rate(self) -> float:
+        return 1 / self.symbol_seconds
+
+    @property
+    def net_bit_rate(self) -> float:
+        """Frame bits per second once FEC parity is paid for."""
+        data, parity = FEC_BLOCK[self.fec]
+        return self.bit_rate * (data / (data + parity) if parity else 1.0)
+
+
+CLASSIC_PROFILE = PhyProfile(TonePair.AUDIBLE, SymbolRate.SLOW, FecLevel.NONE)
+BASELINE_PROFILE = PhyProfile(TonePair.AUDIBLE, SymbolRate.SLOW, FecLevel.STRONG)
+
+
+class FecError(FramingError):
+    """More symbol errors than the frame's FEC can correct. A FramingError, so
+    every V1 receiver that already catches FramingError handles it."""
