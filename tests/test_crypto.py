@@ -5,7 +5,16 @@ import pytest
 
 from common import DecryptionError, KEY_BYTES, MAX_PLAINTEXT, MIN_BODY, NONCE_BYTES, TAG_BYTES
 import crypto
-from crypto import decrypt, encrypt, key_fingerprint, load_key, synced_folder
+from crypto import (
+    PakeError,
+    begin_pake,
+    decrypt,
+    encrypt,
+    key_fingerprint,
+    load_key,
+    respond_pake,
+    synced_folder,
+)
 
 
 @pytest.fixture
@@ -123,6 +132,8 @@ def test_load_key_error_does_not_leak_contents(tmp_path):
 
 
 def test_load_key_warns_on_loose_permissions(tmp_path, capsys):
+    if os.name == "nt":
+        pytest.skip("Windows chmod does not expose POSIX read-group/other permission bits")
     p = tmp_path / "key.bin"
     p.write_bytes(os.urandom(KEY_BYTES))
     p.chmod(0o644)
@@ -198,3 +209,79 @@ def test_load_key_warns_when_synced(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(crypto, "synced_folder", lambda path: "iCloud Drive")
     load_key(str(p))
     assert "may sync to iCloud Drive" in capsys.readouterr().err
+
+
+def test_pake_matches_and_derives_32_byte_key():
+    initiator = begin_pake("shared operator password")
+    initiator_message = initiator.start()
+    responder = respond_pake("shared operator password", initiator_message)
+    responder_message = responder.start()
+
+    initiator_result = initiator.finish(responder_message)
+    responder_result = responder.finish(initiator_message)
+
+    assert len(initiator_result.session_key) == KEY_BYTES
+    assert initiator_result.session_key == responder_result.session_key
+    assert initiator_result.confirmation == responder_result.confirmation
+    initiator.verify_confirmation(responder_result.confirmation)
+    responder.verify_confirmation(initiator_result.confirmation)
+
+
+def test_pake_wrong_password_has_no_matching_confirmation():
+    initiator = begin_pake("correct password")
+    initiator_message = initiator.start()
+    responder = respond_pake("wrong password", initiator_message)
+    responder_message = responder.start()
+
+    initiator_result = initiator.finish(responder_message)
+    responder_result = responder.finish(initiator_message)
+
+    assert initiator_result.session_key != responder_result.session_key
+    assert initiator_result.confirmation != responder_result.confirmation
+    with pytest.raises(PakeError):
+        initiator.verify_confirmation(responder_result.confirmation)
+
+
+def test_pake_fresh_sessions_derive_different_keys():
+    first_a = begin_pake("password")
+    first_am = first_a.start()
+    first_b = respond_pake("password", first_am)
+    first_bm = first_b.start()
+    first_key = first_a.finish(first_bm).session_key
+
+    second_a = begin_pake("password")
+    second_am = second_a.start()
+    second_b = respond_pake("password", second_am)
+    second_bm = second_b.start()
+    second_key = second_a.finish(second_bm).session_key
+
+    assert first_key != second_key
+
+
+def test_pake_replayed_old_transcript_does_not_derive_old_key():
+    first_a = begin_pake("password")
+    old_a_message = first_a.start()
+    first_b = respond_pake("password", old_a_message)
+    old_b_message = first_b.start()
+    first_key = first_a.finish(old_b_message).session_key
+
+    replay_b = respond_pake("password", old_a_message)
+    replay_b_message = replay_b.start()
+    replay_key = replay_b.finish(old_a_message).session_key
+
+    assert replay_key != first_key
+
+
+def test_pake_malformed_and_session_mismatch_fail_cleanly():
+    initiator = begin_pake("password")
+    initiator_message = initiator.start()
+    responder = respond_pake("password", initiator_message)
+    responder_message = responder.start()
+
+    with pytest.raises(PakeError):
+        initiator.finish(b"short")
+
+    tampered = bytearray(responder_message)
+    tampered[0] ^= 1
+    with pytest.raises(PakeError):
+        initiator.finish(bytes(tampered))

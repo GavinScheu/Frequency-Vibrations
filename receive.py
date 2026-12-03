@@ -21,6 +21,8 @@ RECORDINGS_DIR = "recordings"
 
 
 def main(argv=None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description="Listen for and decrypt FSK audio messages.")
     ap.add_argument("--key", help="path to key file (default: $FV_KEY_PATH)")
     ap.add_argument("--device", type=int, default=None, help="input device index")

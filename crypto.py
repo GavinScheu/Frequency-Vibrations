@@ -1,13 +1,23 @@
-"""AES-256-GCM encryption and pre-shared key loading (Jacob)."""
+"""AES-256-GCM encryption, pre-shared key loading, and V2 PAKE (Gavin).
+
+Classic V1 uses `load_key`, `encrypt`, and `decrypt`. V2 can create a fresh
+session key with `PakeSession`, `begin_pake`, and `respond_pake`; that key is
+passed unchanged to `aead.encrypt_bytes`/`decrypt_bytes`.
+"""
 
 import hashlib
 import os
 import stat
 import struct
 import sys
+import hmac as stdlib_hmac
+from dataclasses import dataclass
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes, hmac
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from spake2 import SPAKE2_A, SPAKE2_B
 
 from common import (
     DecryptionError,
@@ -21,6 +31,148 @@ from common import (
 )
 
 MAX_KEY_FILE = 1024  # a key file is 32 bytes binary or 64 hex chars; refuse to read anything huge
+PAKE_SESSION_ID_BYTES = 32
+PAKE_CONFIRMATION_BYTES = 32
+PAKE_CONTEXT = b"Frequency-Vibrations-V2-SPAKE2-HKDF"
+
+
+class PakeError(Exception):
+    """The password-authenticated handshake failed or could not be confirmed."""
+
+
+@dataclass(frozen=True)
+class PakeResult:
+    session_key: bytes
+    confirmation: bytes
+
+
+class PakeSession:
+    """One side of a SPAKE2 exchange followed by key-confirmation.
+
+    The initiator calls begin_pake(), the responder calls respond_pake() with
+    the initiator's initial message, and both exchange start() and finish().
+    """
+
+    def __init__(self, password: str | bytes, initiator: bool,
+                 session_id: bytes | None = None):
+        if isinstance(password, str):
+            password = password.encode("utf-8")
+        if not isinstance(password, bytes) or not password:
+            raise PakeError("PAKE password must be a non-empty string or bytes")
+        if session_id is None:
+            session_id = os.urandom(PAKE_SESSION_ID_BYTES)
+        if len(session_id) != PAKE_SESSION_ID_BYTES:
+            raise PakeError("PAKE session id must be 32 bytes")
+
+        self.initiator = initiator
+        self.session_id = session_id
+        self._password = password
+        self._outbound = None
+        self._inbound = None
+        self._session_key = None
+        self._confirmation = None
+
+        initiator_id = b"FV-V2-initiator"
+        responder_id = b"FV-V2-responder"
+        state = SPAKE2_A if initiator else SPAKE2_B
+        self._spake = state(
+            password,
+            idA=initiator_id,
+            idB=responder_id,
+        )
+
+    def start(self) -> bytes:
+        """Return the wire message containing session id and the SPAKE2 share."""
+        if self._outbound is not None:
+            raise PakeError("PAKE start() can only be called once")
+        self._outbound = self._spake.start()
+        return self.session_id + self._outbound
+
+    def finish(self, peer_message: bytes) -> PakeResult:
+        """Consume the peer share and return the session key plus confirmation."""
+        if len(peer_message) < PAKE_SESSION_ID_BYTES + 1:
+            raise PakeError("malformed PAKE message")
+        peer_session_id = peer_message[:PAKE_SESSION_ID_BYTES]
+        peer_share = peer_message[PAKE_SESSION_ID_BYTES:]
+        if peer_session_id != self.session_id:
+            raise PakeError("PAKE session id mismatch")
+        if self._outbound is None:
+            raise PakeError("call start() before finish()")
+        if self._session_key is not None:
+            raise PakeError("PAKE finish() can only be called once")
+
+        try:
+            spake_key = self._spake.finish(peer_share)
+        except Exception as e:
+            raise PakeError("PAKE exchange failed") from e
+
+        shared = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=self.session_id,
+            info=PAKE_CONTEXT,
+        ).derive(spake_key)
+
+        if self.initiator:
+            initiator_share = self._outbound
+            responder_share = peer_share
+        else:
+            initiator_share = peer_share
+            responder_share = self._outbound
+        transcript = (
+            b"Frequency-Vibrations-V2"
+            + self.session_id
+            + initiator_share
+            + responder_share
+        )
+        confirmation = hmac.HMAC(shared, hashes.SHA256())
+        confirmation.update(b"confirmation" + transcript)
+        confirmation = confirmation.finalize()
+
+        self._session_key = shared
+        self._confirmation = confirmation
+        self._inbound = peer_share
+        return PakeResult(session_key=shared, confirmation=confirmation)
+
+    def verify_confirmation(self, peer_confirmation: bytes) -> None:
+        """Require the peer to prove it derived the same confirmed session key."""
+        if self._confirmation is None:
+            raise PakeError("finish the PAKE exchange before confirming")
+        if not isinstance(peer_confirmation, bytes):
+            raise PakeError("malformed PAKE confirmation")
+        if len(peer_confirmation) != PAKE_CONFIRMATION_BYTES:
+            raise PakeError("malformed PAKE confirmation")
+        if not stdlib_hmac.compare_digest(peer_confirmation, self._confirmation):
+            raise PakeError("wrong password or mismatched PAKE transcript")
+
+
+def begin_pake(password: str | bytes, initiator: bool = True) -> PakeSession:
+    """Create a fresh initiator or responder PAKE session."""
+    return PakeSession(password, initiator=initiator)
+
+
+def respond_pake(password: str | bytes, initiator_message: bytes) -> PakeSession:
+    """Create the responder side after receiving the initiator's start message."""
+    if len(initiator_message) < PAKE_SESSION_ID_BYTES + 1:
+        raise PakeError("malformed initiator PAKE message")
+    return PakeSession(
+        password,
+        initiator=False,
+        session_id=initiator_message[:PAKE_SESSION_ID_BYTES],
+    )
+
+
+def derive_session_key(spake_shared_secret: bytes, session_id: bytes,
+                       context: bytes = PAKE_CONTEXT) -> bytes:
+    """Derive an AES-256 session key from an accepted PAKE shared secret."""
+    if len(session_id) != PAKE_SESSION_ID_BYTES:
+        raise PakeError("PAKE session id must be 32 bytes")
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=KEY_BYTES,
+        salt=session_id,
+        info=context,
+    ).derive(spake_shared_secret)
 
 
 def load_key(path: str | None = None) -> bytes:
@@ -50,7 +202,11 @@ def load_key(path: str | None = None) -> bytes:
         if len(key) != KEY_BYTES:
             raise ValueError(f"{path}: hex key is {len(key)} bytes; need {KEY_BYTES}")
 
-    if os.name == "posix" and mode & (stat.S_IRWXG | stat.S_IRWXO):
+    loose_permissions = (
+        os.name != "nt"
+        and stat.S_IMODE(mode) & (stat.S_IRWXG | stat.S_IRWXO)
+    )
+    if loose_permissions:
         print(f"warning: {path} is accessible by other users; run: chmod 600 {path}", file=sys.stderr)
     warn_if_synced(path)
     return key

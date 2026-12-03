@@ -22,7 +22,8 @@ def in_tmp(tmp_path, monkeypatch):
 def test_default_binary_key(monkeypatch, capsys):
     assert run(monkeypatch) == 0
     assert os.path.getsize("key.bin") == 32
-    assert stat.S_IMODE(os.stat("key.bin").st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(os.stat("key.bin").st_mode) == 0o600
     key = load_key("key.bin")
     out = capsys.readouterr().out
     assert key_fingerprint(key) in out
@@ -31,7 +32,8 @@ def test_default_binary_key(monkeypatch, capsys):
 
 def test_hex_key(monkeypatch, capsys):
     assert run(monkeypatch, "--hex") == 0
-    assert stat.S_IMODE(os.stat("key.hex").st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(os.stat("key.hex").st_mode) == 0o600
     key = load_key("key.hex")
     assert open("key.hex").read() == key.hex() + "\n"
     assert key.hex() not in capsys.readouterr().out
@@ -50,7 +52,8 @@ def test_force_replaces(monkeypatch):
     before = open("key.bin", "rb").read()
     assert run(monkeypatch, "--force") == 0
     assert open("key.bin", "rb").read() != before
-    assert stat.S_IMODE(os.stat("key.bin").st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(os.stat("key.bin").st_mode) == 0o600
     assert not os.path.exists("key.bin.tmp")
 
 

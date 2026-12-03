@@ -32,7 +32,7 @@ def key_file(tmp_path):
 
 def cli(script, *args):
     return subprocess.run([sys.executable, str(ROOT / script), *args],
-                          capture_output=True, text=True)
+                          capture_output=True, text=True, encoding="utf-8")
 
 
 def send_to_wav(tmp_path, msg, key_file):
