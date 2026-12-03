@@ -97,6 +97,30 @@ Role 3 (transport) has landed the Step 0 **frame-type field + fragment header** 
 - **Confirm the fragment budget, Role 2:** a fragment carries ≤ 475 payload bytes (`MAX_PLAINTEXT` 484 − the 9-byte transport header). FEC sits *between framing and modulation*, so it shouldn't shrink this byte budget — but confirm before relying on it, since the fragment header is "confirmed by Role 2 once FEC overhead is accounted for" per the plan.
 - **New files only — no collisions with your work:** `transport.py`, `aead.py`, `sendfile.py`, `recvfile.py`, `tests/test_transport.py`. V1 `send.py` / `receive.py` (classic mode) are untouched, so Role 1's handshake edits to them won't conflict. Classic mode stays available for Role 4's detector comparison and the simplest demo.
 
+### Role 1: PAKE session keys
+
+`crypto.py` provides a SPAKE2-based password-authenticated exchange plus
+HKDF-SHA-256 session-key derivation:
+
+```python
+initiator = begin_pake(password)
+initiator_message = initiator.start()
+
+responder = respond_pake(password, initiator_message)
+responder_message = responder.start()
+
+initiator_result = initiator.finish(responder_message)
+responder_result = responder.finish(initiator_message)
+
+initiator.verify_confirmation(responder_result.confirmation)
+responder.verify_confirmation(initiator_result.confirmation)
+```
+
+Each call produces a fresh 32-byte session key. Wrong passwords or mismatched
+handshake transcripts fail the confirmation step and must prevent the data
+phase. The key is passed directly to `aead.encrypt_bytes` and
+`aead.decrypt_bytes`; it is not persisted or printed.
+
 ## Agreed constants (`common.py`)
 
 | Constant | Value |

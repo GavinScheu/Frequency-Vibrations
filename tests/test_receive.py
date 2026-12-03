@@ -40,7 +40,7 @@ def wav_of(tmp_path, msg, key, name="m.wav"):
 
 def receive_cli(*args, env=None):
     return subprocess.run([sys.executable, str(RECEIVE), *args], capture_output=True,
-                          text=True, env={**os.environ, **(env or {})})
+                          text=True, encoding="utf-8", env={**os.environ, **(env or {})})
 
 
 def test_from_wav(tmp_path, key, key_file):
