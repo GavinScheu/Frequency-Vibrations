@@ -1,8 +1,12 @@
 """Sender CLI (Jacob).
 
-Usage: python send.py "hello" --key key.bin --out msg.wav --play
+Usage: python send.py "hello" --key key.bin --out msg.wav --play    # V1: one-way
+       python send.py "hello" --password                           # V2: two-way session
 
-Pipeline: encrypt -> frame -> modulate -> write_wav / play
+V1 pipeline: encrypt -> frame -> modulate -> write_wav / play
+V2 (--password): PAKE handshake -> channel probe -> the message as an ARQ file
+transfer (session.py), so there is no length limit. The other computer runs
+receive.py --password.
 """
 
 import argparse
@@ -60,8 +64,12 @@ def main() -> int:
     parser.add_argument("--out", help="write the audio to this WAV file")
     parser.add_argument("--play", action="store_true", help="play the audio through the speaker")
     parser.add_argument("--device", type=int, help="sounddevice output device index")
+    parser.add_argument("--password", action="store_true",
+                        help="V2: run a live two-way session (handshake, probe, ARQ) instead")
     args = parser.parse_args()
 
+    if args.password:
+        return _send_v2(args.message, args.device)
     if not args.out and not args.play:
         parser.error("nothing to do: give --out, --play, or both")
 
@@ -82,6 +90,26 @@ def main() -> int:
     if args.play:
         play(samples, args.device)
     return 0
+
+
+def _send_v2(message: str, device) -> int:
+    from common import TransportError
+    from crypto import PakeError
+    import session
+
+    try:
+        password = session.read_password()
+        with session.AudioLink(device=device) as link:
+            s = session.initiate(link, password)
+            if not session.send_file(link, s, message.encode("utf-8"), log=print):
+                print("error: the receiver never acknowledged the message", file=sys.stderr)
+                return 1
+        return 0
+    except PakeError:
+        print("error: handshake failed (wrong password?)", file=sys.stderr)
+    except (TransportError, OSError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":

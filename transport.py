@@ -20,7 +20,8 @@ missing (selective repeat), rather than retransmitting the whole message.
 
 The ARQ logic (ArqSender / ArqReceiver / run_transfer) works on frame *bytes*
 and knows nothing about audio, so it is deterministic and testable without
-hardware. Audio is confined to the ``through_audio`` carrier and the CLIs.
+hardware. Audio is confined to the ``through_audio`` carrier here and to
+session.py, which runs this ARQ over a live half-duplex link.
 
 Control frames (ACK/NAK) reuse the same envelope: the fragment header already
 carries MSG_ID and TOTAL, so an ACK needs no payload and a NAK carries only a
@@ -42,7 +43,6 @@ from common import (
     MSG_ID_BYTES,
     ReassemblyError,
     TRANSPORT_HEADER_BYTES,
-    TURN_GAP_SECONDS,
     TransportError,
 )
 import aead
@@ -356,39 +356,3 @@ def transfer_loopback(data: bytes, key, *, loss: float = 0.0, seed: int = 0, pro
         return carry([f for f in frames if rng.random() >= loss])
 
     return run_transfer(data, key, lossy_forward, carry)
-
-
-# --------------------------------------------------------------------------- #
-# Live audio turn-taking helpers (over-the-air; validated at M4, needs mic +   #
-# speaker). Each fragment is its own discrete FSK transmission.                #
-# --------------------------------------------------------------------------- #
-def play_frame(frame: bytes, device=None, gap_seconds: float = TURN_GAP_SECONDS,
-               profile=None) -> None:
-    """Modulate one frame and play it, then hold a short silence gap so the far
-    end can tell fragments (and turns) apart."""
-    import time
-
-    import modem
-
-    modem.play(_modulate(frame, profile), device=device)
-    if gap_seconds:
-        time.sleep(gap_seconds)
-
-
-def record_frame(seconds: float, device=None, profile=None) -> bytes | None:
-    """Record a fixed window and demodulate one frame, or None if nothing decodes.
-
-    Mirrors listener.record_and_decode's capture, but hands back the raw frame
-    bytes for the transport receiver instead of decrypting to text.
-    """
-    import sounddevice as sd
-
-    from common import SAMPLE_RATE
-
-    audio = sd.rec(int(SAMPLE_RATE * seconds), samplerate=SAMPLE_RATE,
-                   channels=1, dtype="float32", device=device)
-    sd.wait()
-    try:
-        return _demodulate(audio[:, 0], profile)
-    except (DemodulationError, FramingError):
-        return None

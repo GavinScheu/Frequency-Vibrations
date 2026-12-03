@@ -1,0 +1,215 @@
+"""V2 session tests: the live protocol (handshake -> probe -> ARQ transfer) run
+end to end over LoopbackLink, with individual transmissions lost on purpose."""
+
+import os
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import pytest
+
+from common import BASELINE_PROFILE, HandshakeStep, SAMPLE_RATE, TransportError
+from crypto import PakeError
+from framing import frame
+import phy
+import session as S
+
+PASSWORD = "orange-kettle-42"
+NEGOTIATED = phy.parse_profile("ultrasonic-fast-light")
+
+
+def drop_nth(*numbers):
+    """A channel that loses the given transmissions (1-based) of one side."""
+    count = {"n": 0}
+
+    def channel(samples):
+        count["n"] += 1
+        return None if count["n"] in numbers else samples
+    return channel
+
+
+def run_pair(forward=None, reverse=None, data=b"x" * 1200, password=PASSWORD,
+             responder_password=None, timing=S.LOOPBACK_TIMING):
+    """Initiator in this thread, responder in another; returns both outcomes."""
+    a, b = S.LoopbackLink.pair(forward, reverse, timing)
+
+    def responder():
+        s, link = S.respond(b, responder_password or password)
+        return S.receive_file(link, s), s
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(responder)
+        s = S.initiate(a, password)
+        sent = S.send_file(a, s, data)
+        received, s_b = future.result()
+    return sent, s, received, s_b
+
+
+# --------------------------------------------------------------------------- #
+# Happy path                                                                  #
+# --------------------------------------------------------------------------- #
+def test_password_session_negotiates_and_transfers():
+    data = os.urandom(2000)
+    sent, s_a, received, s_b = run_pair(data=data)
+    assert sent and received == data
+    assert s_a.key == s_b.key and len(s_a.key) == 32
+    assert s_a.profile == s_b.profile == NEGOTIATED
+
+
+def test_every_session_gets_a_fresh_key():
+    _, first, _, _ = run_pair(data=b"one")
+    _, second, _, _ = run_pair(data=b"two")
+    assert first.key != second.key
+
+
+def test_loopback_transfer_helper_with_static_key_and_loss():
+    data = os.urandom(3000)
+    out, s = S.loopback_transfer(data, key=os.urandom(32), data_channel=drop_nth(2, 5))
+    assert out == data and s.profile == NEGOTIATED
+
+
+def test_fixed_profile_skips_the_probe():
+    out, s = S.loopback_transfer(b"hello", password=PASSWORD, profile=BASELINE_PROFILE)
+    assert out == b"hello" and s.profile == BASELINE_PROFILE
+
+
+# --------------------------------------------------------------------------- #
+# Wrong password: no key, no data phase                                       #
+# --------------------------------------------------------------------------- #
+def test_wrong_password_fails_cleanly_on_both_sides():
+    a, b = S.LoopbackLink.pair()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(S.respond, b, "a different password")
+        with pytest.raises(PakeError):
+            S.initiate(a, PASSWORD)
+        with pytest.raises(PakeError):
+            future.result()
+    assert a.inbox.empty()  # nothing further was sent: no probe, no data
+
+
+def test_empty_password_is_refused():
+    a, _ = S.LoopbackLink.pair()
+    with pytest.raises(ValueError):
+        S.initiate(a, "")
+
+
+def test_initiator_alone_times_out():
+    fast = S.Timing(end_of_turn=0.05, margin=0.1, first_contact=0.5)
+    a, _ = S.LoopbackLink.pair(timing=fast)
+    with pytest.raises(TransportError):
+        S.initiate(a, PASSWORD)
+
+
+def test_responder_alone_times_out():
+    fast = S.Timing(end_of_turn=0.05, margin=0.1, first_contact=0.5)
+    _, b = S.LoopbackLink.pair(timing=fast)
+    with pytest.raises(TransportError):
+        S.respond(b, PASSWORD)
+
+
+# --------------------------------------------------------------------------- #
+# Each setup message lost once                                                #
+# Initiator sends: 1 share, 2 confirm, 3 probe, 4.. data. Responder sends:     #
+# 1 share+confirm, 2 probe reply, 3 ACK.                                       #
+# --------------------------------------------------------------------------- #
+def test_lost_initiator_share_is_retried():
+    sent, s_a, received, s_b = run_pair(forward=drop_nth(1))
+    assert sent and s_a.key == s_b.key
+
+
+def test_lost_responder_share_is_retried():
+    sent, s_a, received, s_b = run_pair(reverse=drop_nth(1))
+    assert sent and s_a.key == s_b.key
+
+
+def test_lost_confirmation_is_implied_by_the_probe():
+    sent, s_a, received, s_b = run_pair(forward=drop_nth(2))
+    assert sent and s_a.key == s_b.key
+    assert s_a.profile == s_b.profile == NEGOTIATED  # the whole probe was replayed
+
+
+def test_lost_probe_still_transfers_at_baseline():
+    sent, s_a, received, s_b = run_pair(forward=drop_nth(3))
+    assert sent
+    assert s_a.profile == s_b.profile == BASELINE_PROFILE
+
+
+def test_lost_probe_reply_leaves_sides_on_different_profiles_but_still_works():
+    data = os.urandom(1000)
+    sent, s_a, received, s_b = run_pair(reverse=drop_nth(2), data=data)
+    assert sent and received == data
+    assert s_a.profile == BASELINE_PROFILE and s_b.profile == NEGOTIATED
+
+
+def test_lost_ack_is_answered_again():
+    data = os.urandom(600)
+    sent, _, received, _ = run_pair(reverse=drop_nth(3), data=data)
+    assert sent and received == data
+
+
+def test_lost_data_fragments_are_resent():
+    data = os.urandom(2500)
+    sent, _, received, _ = run_pair(forward=drop_nth(4, 6, 7), data=data)
+    assert sent and received == data
+
+
+# --------------------------------------------------------------------------- #
+# Handshake frames                                                            #
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("payload", [b"", b"x" * 10, b"y" * 97])
+def test_handshake_frame_round_trip(payload):
+    step, out = S.parse_handshake(S.handshake_frame(HandshakeStep.RESPONDER_SHARE, payload))
+    assert (step, out) == (HandshakeStep.RESPONDER_SHARE, payload)
+
+
+def test_non_handshake_frames_are_rejected():
+    with pytest.raises(TransportError):
+        S.parse_handshake(frame(bytes([5, 0, 0, 1]) + bytes(40)))  # DATA_FRAGMENT type byte
+    with pytest.raises(TransportError):
+        S.parse_handshake(frame(bytes([2, 9, 0, 0]) + bytes(40)))  # unknown step
+
+
+# --------------------------------------------------------------------------- #
+# Energy gate (the AudioLink's capture logic)                                  #
+# --------------------------------------------------------------------------- #
+BLOCK = 1024
+
+
+def blocks(seconds, level, seed=0):
+    rng = np.random.default_rng(seed)
+    n = int(seconds * SAMPLE_RATE / BLOCK)
+    return [rng.normal(0, level, BLOCK).astype(np.float32) for _ in range(n)]
+
+
+def feed_all(gate, stream):
+    return [out for b in stream if (out := gate.feed(b)) is not None]
+
+
+def test_gate_splits_transmissions_on_silence():
+    gate = S.Gate(threshold=0.05, hang_seconds=0.8)
+    stream = blocks(1, 0.001) + blocks(2, 0.5) + blocks(1.5, 0.001) + blocks(1, 0.5) + blocks(1, 0.001)
+    found = feed_all(gate, stream)
+    assert len(found) == 2
+    assert len(found[0]) / SAMPLE_RATE == pytest.approx(2 + 0.8 + 0.3, abs=0.1)  # signal + hang + pre-roll
+
+
+def test_gate_keeps_internal_short_gaps_together():
+    gate = S.Gate(threshold=0.05, hang_seconds=0.8)
+    stream = blocks(0.5, 0.001) + blocks(1, 0.5) + blocks(0.1, 0.001) + blocks(1, 0.5) + blocks(1, 0.001)
+    assert len(feed_all(gate, stream)) == 1
+
+
+def test_gate_discards_clicks_and_caps_runaway_noise():
+    gate = S.Gate(threshold=0.05, hang_seconds=0.5, max_seconds=3.0)
+    assert feed_all(gate, blocks(0.5, 0.001) + blocks(0.05, 0.5) + blocks(1, 0.001)) == []
+    capped = feed_all(gate, blocks(10, 0.5))
+    assert capped and all(len(c) / SAMPLE_RATE <= 3.1 for c in capped)
+
+
+def test_gate_captures_a_real_frame_that_decodes():
+    f = frame(os.urandom(64))
+    signal = np.concatenate([np.zeros(SAMPLE_RATE, np.float32), phy.modulate(f, BASELINE_PROFILE),
+                             np.zeros(SAMPLE_RATE, np.float32)])
+    gate = S.Gate(threshold=0.05)
+    found = feed_all(gate, [signal[i:i + BLOCK] for i in range(0, len(signal), BLOCK)])
+    assert len(found) == 1
+    assert phy.demodulate(found[0], BASELINE_PROFILE) == f

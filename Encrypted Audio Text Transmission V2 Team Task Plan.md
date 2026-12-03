@@ -27,12 +27,12 @@ Extend `common.py` with the shared pieces every role needs, the same way v1 agre
 
 *(continuation of the `crypto.py`/`keygen.py`/`send.py` area)*
 
-- [ ] Implement a password-authenticated key exchange (SPAKE2 via the `spake2` package, or CPace) run as a short control-message exchange over the audio link, bootstrapped by a short password both operators already know
-- [ ] Derive a fresh AES-256-GCM session key per session via HKDF from the shared secret; never persist it — each session gets a new key (forward secrecy), replacing one static `key.bin` used forever
-- [ ] Confirm the design resists an in-room attacker who doesn't know the password: they can't complete the exchange or substitute their own key
-- [ ] Update `keygen.py` so setup becomes "both operators agree on and enter a short password," while keeping the old static-key path available behind a flag so loopback tests and CI don't need two live operators
-- [ ] Update `send.py`/`receive.py` to run the handshake first, then proceed with the derived session key exactly as v1 did
-- [ ] Tests: wrong password fails cleanly with no key derived and no data phase entered; two sessions with the same password derive different keys; a captured handshake transcript replayed later can't be used to derive the session key; a MITM relay without the password can't complete it
+- [x] Implement a password-authenticated key exchange (SPAKE2 via the `spake2` package, or CPace) run as a short control-message exchange over the audio link, bootstrapped by a short password both operators already know
+- [x] Derive a fresh AES-256-GCM session key per session via HKDF from the shared secret; never persist it — each session gets a new key (forward secrecy), replacing one static `key.bin` used forever
+- [x] Confirm the design resists an in-room attacker who doesn't know the password: they can't complete the exchange or substitute their own key
+- [x] Update `keygen.py` so setup becomes "both operators agree on and enter a short password," while keeping the old static-key path available behind a flag so loopback tests and CI don't need two live operators
+- [x] Update `send.py`/`receive.py` to run the handshake first, then proceed with the derived session key exactly as v1 did
+- [x] Tests: wrong password fails cleanly with no key derived and no data phase entered; two sessions with the same password derive different keys; a captured handshake transcript replayed later can't be used to derive the session key; a MITM relay without the password can't complete it
 
 **Depends on:** the frame-type field and turn-taking model from Role 3 (stub them until they land); runs at Role 2's fixed safe baseline, before any rate negotiation.
 
@@ -52,12 +52,12 @@ Extend `common.py` with the shared pieces every role needs, the same way v1 agre
 
 *(the biggest architectural change: v1's tools are one-shot and one-directional)*
 
-- [ ] Split arbitrary binary data — files and images, not just ≤484-byte text — into numbered fragments, each sized to fit one frame; add a fragment header (message ID, fragment index, total count) above the length+CRC header
-- [ ] Reassemble the original bytes from fragments arriving in any order, and detect which are missing
-- [ ] Build the reverse audio channel: the receiver acknowledges what it got; the sender resends only the missing fragments (selective repeat), not the whole message
-- [ ] Build the half-duplex turn-taking logic a single speaker/mic pair needs once data flows both ways
-- [ ] Define and own the frame-type field in `common.py` (see Step 0) — the first thing to land since Roles 1 and 2 build against it
-- [ ] Tests: a multi-fragment file round-trips over WAV loopback with no loss; with simulated dropped fragments, ARQ recovers exactly the missing ones without resending the whole file; out-of-order and duplicate fragment delivery reassemble correctly; a message larger than v1's 512-byte limit transmits successfully
+- [x] Split arbitrary binary data — files and images, not just ≤484-byte text — into numbered fragments, each sized to fit one frame; add a fragment header (message ID, fragment index, total count) above the length+CRC header
+- [x] Reassemble the original bytes from fragments arriving in any order, and detect which are missing
+- [x] Build the reverse audio channel: the receiver acknowledges what it got; the sender resends only the missing fragments (selective repeat), not the whole message
+- [x] Build the half-duplex turn-taking logic a single speaker/mic pair needs once data flows both ways
+- [x] Define and own the frame-type field in `common.py` (see Step 0) — the first thing to land since Roles 1 and 2 build against it
+- [x] Tests: a multi-fragment file round-trips over WAV loopback with no loss; with simulated dropped fragments, ARQ recovers exactly the missing ones without resending the whole file; out-of-order and duplicate fragment delivery reassemble correctly; a message larger than v1's 512-byte limit transmits successfully
 
 **Depends on:** nothing to start (fragmentation/reassembly and the frame-type field can be built and tested standalone); the full ARQ loop needs Role 2's modem/demod stable enough to test against.
 
@@ -65,8 +65,8 @@ Extend `common.py` with the shared pieces every role needs, the same way v1 agre
 
 *(the proposal's security-motivation paragraph plus its entire evaluation section)*
 
-- [ ] Upgrade the detector from matching one known tone pattern to recognizing the general signature of this class of channel: sustained narrowband energy, FSK-like tone switching between a small set of frequencies, and activity in the near-ultrasonic range, against arbitrary input audio
-- [ ] Measure the false-positive rate: run the detector against normal room audio, speech, and music and report how often it misfires, not just how well it catches real transmissions
+- [x] Upgrade the detector from matching one known tone pattern to recognizing the general signature of this class of channel: sustained narrowband energy, FSK-like tone switching between a small set of frequencies, and activity in the near-ultrasonic range, against arbitrary input audio
+- [x] Measure the false-positive rate: run the detector against normal room audio, speech, and music and report how often it misfires, not just how well it catches real transmissions
 - [ ] Build the evaluation campaign, extending `measure_ber.py`'s pattern:
   - [ ] Maximum reliable distance, and how throughput changes with distance and background noise
   - [ ] Largest file sent intact, and how FEC + ARQ behave together in a noisy room

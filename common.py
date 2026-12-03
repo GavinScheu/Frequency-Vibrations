@@ -231,3 +231,29 @@ BASELINE_PROFILE = PhyProfile(TonePair.AUDIBLE, SymbolRate.SLOW, FecLevel.STRONG
 class FecError(FramingError):
     """More symbol errors than the frame's FEC can correct. A FramingError, so
     every V1 receiver that already catches FramingError handles it."""
+
+
+# ===========================================================================
+# V2 handshake wire format (Role 1 messages, carried by the session layer)
+# ---------------------------------------------------------------------------
+# Sent at BASELINE_PROFILE before any key exists, so these frames are NOT
+# encrypted. That is safe: SPAKE2 messages reveal nothing about the password,
+# and the confirmations are MACs under the derived key. Three messages:
+#     initiator -> responder   INITIATOR_SHARE    session id + SPAKE2 share
+#     responder -> initiator   RESPONDER_SHARE    session id + SPAKE2 share + confirmation
+#     initiator -> responder   INITIATOR_CONFIRM  confirmation
+# ABORT tells the responder the initiator rejected its confirmation (wrong
+# password), so it can fail fast instead of timing out.
+# Body: TYPE(1) = CONTROL_HANDSHAKE | STEP(1) | LEN(2) | PAYLOAD | zero padding to MIN_BODY
+# ===========================================================================
+
+
+class HandshakeStep(IntEnum):
+    INITIATOR_SHARE = 0
+    RESPONDER_SHARE = 1
+    INITIATOR_CONFIRM = 2
+    ABORT = 3
+
+
+HANDSHAKE_HEADER_BYTES = 4      # TYPE, STEP, LEN(2)
+HANDSHAKE_ATTEMPTS = 3          # initiator restarts the exchange this many times on silence

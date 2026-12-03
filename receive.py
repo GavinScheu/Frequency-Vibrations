@@ -4,6 +4,7 @@ receive.py — receiver CLI (Role 4).
     python receive.py --key key.bin [--device N]           # live listen
     python receive.py --key key.bin --record-seconds 15    # push-to-listen
     python receive.py --key key.bin --from-wav msg.wav     # offline decode
+    python receive.py --password                           # V2: one two-way session
 
 Prints the key fingerprint at startup, then each decoded message with a
 timestamp. On any failure it prints one clean line (e.g.
@@ -35,7 +36,12 @@ def main(argv=None) -> int:
                     help="optional label for a saved push-to-listen recording")
     ap.add_argument("--from-wav", default=None,
                     help="decode a WAV file offline instead of using the mic")
+    ap.add_argument("--password", action="store_true",
+                    help="V2: answer one live session from send.py --password (handshake, probe, ARQ)")
     args = ap.parse_args(argv)
+
+    if args.password:
+        return _receive_v2(args.device)
 
     if args.recording_name and (
         args.record_seconds is None or not args.save_recordings
@@ -74,6 +80,31 @@ def main(argv=None) -> int:
         listener.run()
     except KeyboardInterrupt:
         print("\n" + listener.failures.summary())
+    return 0
+
+
+def _receive_v2(device) -> int:
+    from common import TransportError
+    from crypto import PakeError
+    from decoder import sanitize
+    import session
+
+    try:
+        password = session.read_password()
+        with session.AudioLink(device=device) as link:
+            print("[listening] waiting for the sender; Ctrl-C to stop")
+            s, link = session.respond(link, password)
+            data = session.receive_file(link, s)
+    except PakeError:
+        print("error: handshake failed (wrong password?)", file=sys.stderr)
+        return 1
+    except (TransportError, OSError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\n[stopped]", file=sys.stderr)
+        return 1
+    print(timestamped(sanitize(data.decode("utf-8", errors="replace"))))
     return 0
 
 

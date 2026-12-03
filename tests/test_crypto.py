@@ -222,7 +222,7 @@ def test_pake_matches_and_derives_32_byte_key():
 
     assert len(initiator_result.session_key) == KEY_BYTES
     assert initiator_result.session_key == responder_result.session_key
-    assert initiator_result.confirmation == responder_result.confirmation
+    assert initiator_result.confirmation != responder_result.confirmation  # role-labelled
     initiator.verify_confirmation(responder_result.confirmation)
     responder.verify_confirmation(initiator_result.confirmation)
 
@@ -285,3 +285,41 @@ def test_pake_malformed_and_session_mismatch_fail_cleanly():
     tampered[0] ^= 1
     with pytest.raises(PakeError):
         initiator.finish(bytes(tampered))
+
+
+def test_pake_rejects_a_reflected_confirmation():
+    """An attacker who echoes our own confirmation back must not pass."""
+    initiator = begin_pake("password")
+    initiator_message = initiator.start()
+    responder = respond_pake("password", initiator_message)
+    initiator_result = initiator.finish(responder.start())
+    responder_result = responder.finish(initiator_message)
+    with pytest.raises(PakeError):
+        initiator.verify_confirmation(initiator_result.confirmation)
+    with pytest.raises(PakeError):
+        responder.verify_confirmation(responder_result.confirmation)
+
+
+def test_pake_mitm_without_password_cannot_complete():
+    """Mallory sits between the operators and runs her own PAKE with each side
+    using a guessed password. Neither honest side accepts her confirmation."""
+    alice = begin_pake("real password")
+    alice_message = alice.start()
+
+    to_bob = begin_pake("guess")                 # Mallory posing as the initiator
+    to_bob_message = to_bob.start()
+    bob = respond_pake("real password", to_bob_message)
+    bob_message = bob.start()
+    bob_result = bob.finish(to_bob_message)
+    mallory_with_bob = to_bob.finish(bob_message)
+
+    to_alice = respond_pake("guess", alice_message)  # Mallory posing as the responder
+    alice_result = alice.finish(to_alice.start())
+    mallory_with_alice = to_alice.finish(alice_message)
+
+    assert alice_result.session_key != mallory_with_alice.session_key
+    assert bob_result.session_key != mallory_with_bob.session_key
+    with pytest.raises(PakeError):
+        alice.verify_confirmation(mallory_with_alice.confirmation)
+    with pytest.raises(PakeError):
+        bob.verify_confirmation(mallory_with_bob.confirmation)
