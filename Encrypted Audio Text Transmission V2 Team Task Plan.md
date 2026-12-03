@@ -40,11 +40,11 @@ Extend `common.py` with the shared pieces every role needs, the same way v1 agre
 
 *(continuation of the `modem.py`/`demod.py` area)*
 
-- [ ] Add forward error correction between framing and modulation (Reed–Solomon via `reedsolo`, or a simpler block/convolutional code) so dropped or flipped bits get corrected instead of destroying the frame
-- [ ] Add interleaving: permute coded bits/symbols before modulation and de-permute after demodulation, so a burst of interference becomes scattered, correctable errors instead of one unrecoverable gap
-- [ ] Support more than one symbol rate (today's 10 ms/100 bit/s plus faster options, down to the 5 ms/200 bit/s already clean in simulation) and more than one tone pair, including a quieter near-ultrasonic pair (~17–19 kHz)
-- [ ] Implement a channel probe: a short known sequence at link start that the receiver measures (SNR/noise floor) and reports back on, so both ends agree on symbol rate, tone pair, and FEC strength for the session
-- [ ] Tests: FEC round-trips bits under injected random and burst errors at several severities; each tone-pair/rate combination round-trips cleanly in simulation; negotiation picks the faster/quieter option on a clean channel and falls back to the safe baseline on a noisy one
+- [x] Add forward error correction between framing and modulation (Reed–Solomon via `reedsolo`, or a simpler block/convolutional code) so dropped or flipped bits get corrected instead of destroying the frame
+- [x] Add interleaving: permute coded bits/symbols before modulation and de-permute after demodulation, so a burst of interference becomes scattered, correctable errors instead of one unrecoverable gap
+- [x] Support more than one symbol rate (today's 10 ms/100 bit/s plus faster options, down to the 5 ms/200 bit/s already clean in simulation) and more than one tone pair, including a quieter near-ultrasonic pair (~17–19 kHz)
+- [x] Implement a channel probe: a short known sequence at link start that the receiver measures (SNR/noise floor) and reports back on, so both ends agree on symbol rate, tone pair, and FEC strength for the session
+- [x] Tests: FEC round-trips bits under injected random and burst errors at several severities; each tone-pair/rate combination round-trips cleanly in simulation; negotiation picks the faster/quieter option on a clean channel and falls back to the safe baseline on a noisy one
 
 **Depends on:** Role 3 for the reverse message carrying the probe report and the agreed frame-type byte for probe/negotiation messages.
 

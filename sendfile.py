@@ -2,6 +2,12 @@
 
     python sendfile.py photo.png --key key.bin --self-test out.png   # no hardware
     python sendfile.py photo.png --key key.bin [--device N]          # live (M4/OTA)
+    python sendfile.py photo.png --key key.bin --phy auto ...        # V2 PHY: probe, then FEC
+
+--phy picks the physical layer: "classic" (default, V1 on the wire), a named
+profile such as "baseline" or "ultrasonic-fast-light", or "auto" to run the
+channel probe first and use whatever it negotiates (recvfile.py must use the
+same --phy auto).
 
 Role-symmetric with recvfile.py: this side transmits the file's fragments, then
 listens on the reverse channel for the receiver's ACK/NAK and resends only the
@@ -20,10 +26,12 @@ import sys
 
 from common import ACK_TIMEOUT_SECONDS, ARQ_MAX_ROUNDS, DecryptionError, FramingError, TransportError
 from crypto import key_fingerprint, load_key
+import phy
+import probe
 import transport
 
 
-def _live_send(data: bytes, key: bytes, device, verbose=True) -> bool:
+def _live_send(data: bytes, key: bytes, device, profile=None, verbose=True) -> bool:
     """Transmit the file and run the ARQ loop over real audio. Returns True on
     confirmed delivery. (Experimental: OTA validation is M4.)"""
     sender = transport.ArqSender(data, key)
@@ -36,8 +44,8 @@ def _live_send(data: bytes, key: bytes, device, verbose=True) -> bool:
         if verbose:
             print(f"[round {round_no}] transmitting {len(burst)} fragment(s)")
         for frame in burst:
-            transport.play_frame(frame, device=device)
-        reply = transport.record_frame(ACK_TIMEOUT_SECONDS, device=device)
+            transport.play_frame(frame, device=device, profile=profile)
+        reply = transport.record_frame(ACK_TIMEOUT_SECONDS, device=device, profile=profile)
         try:
             sender.on_reply(reply or b"")
         except (FramingError, DecryptionError, TransportError):
@@ -60,7 +68,17 @@ def main(argv=None) -> int:
                          "and write the received bytes to OUT (must match the input)")
     ap.add_argument("--loss", type=float, default=0.0,
                     help="with --self-test, drop this fraction (0..1) of each burst to exercise ARQ")
+    ap.add_argument("--phy", default="classic",
+                    help='PHY profile: classic (default), baseline, e.g. ultrasonic-fast-light, '
+                         'or auto to negotiate with the channel probe')
     args = ap.parse_args(argv)
+
+    if args.phy != "auto":
+        try:
+            phy.parse_profile(args.phy)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
 
     try:
         key = load_key(args.key)
@@ -79,9 +97,11 @@ def main(argv=None) -> int:
     total = transport.fragment_count(len(data))
     print(f"file {args.file}: {len(data)} bytes -> {total} fragment(s)")
 
+    profile = _choose_profile(args.phy, key, args.device, live=not args.self_test)
+
     if args.self_test:
         try:
-            received = transport.transfer_loopback(data, key, loss=args.loss)
+            received = transport.transfer_loopback(data, key, loss=args.loss, profile=profile)
         except TransportError as e:
             print(f"error: self-test transfer failed: {e}", file=sys.stderr)
             return 1
@@ -98,7 +118,22 @@ def main(argv=None) -> int:
               f"(loss={args.loss}) -> {args.self_test}")
         return 0
 
-    return 0 if _live_send(data, key, args.device) else 1
+    return 0 if _live_send(data, key, args.device, profile) else 1
+
+
+def _choose_profile(name: str, key: bytes, device, live: bool):
+    """None for classic (the unchanged V1 path), else the PhyProfile to use."""
+    if name == "classic":
+        return None
+    if name != "auto":
+        profile = phy.parse_profile(name)
+    elif live:
+        print("[probe] sounding the channel")
+        profile = probe.live_initiate(key, device=device)
+    else:
+        profile, _ = probe.negotiate(key, lambda x: x, lambda x: x)
+    print(f"phy {phy.profile_name(profile)} ({profile.net_bit_rate:.0f} bit/s net)")
+    return profile
 
 
 if __name__ == "__main__":

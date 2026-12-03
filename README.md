@@ -121,6 +121,44 @@ handshake transcripts fail the confirmation step and must prevent the data
 phase. The key is passed directly to `aead.encrypt_bytes` and
 `aead.decrypt_bytes`; it is not persisted or printed.
 
+### Role 2: PHY — FEC, interleaving, adaptive modulation
+
+New modules, with V1 `modem.py`/`demod.py` left untouched: `fec.py`
+(Reed–Solomon via `reedsolo` + byte interleaving), `phy.py` (FSK at any
+negotiated profile) and `probe.py` (channel probe + negotiation).
+`CLASSIC_PROFILE` produces the same samples as `modem.modulate`, so classic
+mode and `reference.wav` don't change.
+
+```python
+import phy, probe
+from common import BASELINE_PROFILE
+
+agreed, _ = probe.negotiate(session_key, forward, reverse)   # or probe.live_initiate / live_respond
+samples = phy.modulate(frame_bytes, agreed)                   # FEC-encode + interleave + FSK
+frame_bytes = phy.demodulate(samples, agreed)                 # raises FecError (a FramingError)
+```
+
+- **Profiles** (`common.py`): tone pair (audible 2000/3000 Hz, or near-ultrasonic
+  17000/19000 Hz to match `detection_eval/bands.py`) × symbol rate (10 ms or
+  5 ms) × FEC (`NONE`, `LIGHT` = RS(72,64), `STRONG` = RS(48,32)). The handshake
+  and probe always run at `BASELINE_PROFILE` (audible, 10 ms, STRONG).
+- **FEC layout:** the 4-byte header gets its own RS codeword (decoded first to
+  learn the body length); the body is split into ≤64/32-byte blocks that are
+  RS-encoded and interleaved byte by byte, so a burst is spread across all
+  blocks. A full frame at STRONG survives ~128 consecutive bad bytes (~10 s of
+  noise at 100 bit/s). FEC adds air time only: the 475-byte fragment budget
+  is unchanged.
+- **Probe:** an authenticated `CONTROL_PROBE` frame followed by one known
+  segment per tone pair × rate. The responder measures bit errors, tone contrast
+  and noise floor, picks the fastest usable setting (quieter pair breaks ties),
+  and answers with an authenticated `CONTROL_PROBE_REPLY`. In simulation:
+  clean → `ultrasonic-fast-light`; −8 dB → fast + STRONG; ultrasonic filtered
+  out → `audible-fast-light`; −16 dB or worse → baseline.
+- **CLIs:** `sendfile.py`/`recvfile.py --phy auto|classic|baseline|<name>`
+  (default `classic`). `--phy auto --self-test` negotiates and transfers in-process.
+- **Thresholds** in `probe.py` (`CLEAN_CONTRAST_DB`, `USABLE_CONTRAST_DB`,
+  `USABLE_BER`) come from simulation; retune them from the M4 runs.
+
 ## Agreed constants (`common.py`)
 
 | Constant | Value |
