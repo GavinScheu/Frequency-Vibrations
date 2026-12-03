@@ -33,7 +33,7 @@ The window where **frame success stays high but detection rate drops** is the co
 
 - Largest file reassembled intact: **2048 bytes**
 - Theoretical ceiling: 1789800 bytes
-- FEC: not implemented in modem.py yet (Role 2); ARQ measured alone
+- FEC: Reed-Solomon RS(48,32) + interleaving (baseline profile) vs none (classic)
 
 | Forward loss | ARQ rounds | Recovered |
 |---:|---:|---|
@@ -41,9 +41,14 @@ The window where **frame success stays high but detection rate drops** is the co
 | 20% | 2 | yes |
 | 40% | 5 | yes |
 
-| Acoustic SNR | ARQ rounds | Recovered |
-|---|---:|---|
-| clean | 1 | yes |
-| 10 dB | 1 | yes |
-| 5 dB | 1 | yes |
+| Acoustic SNR | PHY | ARQ rounds | Recovered |
+|---|---|---:|---|
+| clean | audible-slow-none | 1 | yes |
+| 0 dB | audible-slow-none | 1 | yes |
+| -8 dB | audible-slow-none | 1 | yes |
+| -12 dB | audible-slow-none | 8 | NO |
+| clean | audible-slow-strong | 1 | yes |
+| 0 dB | audible-slow-strong | 1 | yes |
+| -8 dB | audible-slow-strong | 1 | yes |
+| -12 dB | audible-slow-strong | 1 | yes |
 

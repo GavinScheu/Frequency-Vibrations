@@ -89,10 +89,11 @@ def file_section(evalr) -> str:
     for r in f["loss"]:
         out.append(f"| {r['loss_fraction']*100:.0f}% | {r['rounds']} "
                    f"| {'yes' if r['recovered'] else 'NO'} |")
-    out += ["", "| Acoustic SNR | ARQ rounds | Recovered |", "|---|---:|---|"]
+    out += ["", "| Acoustic SNR | PHY | ARQ rounds | Recovered |", "|---|---|---:|---|"]
     for r in f["noise"]:
         lbl = _snr_label(r["snr_db"])
-        out.append(f"| {lbl} | {r['rounds']} | {'yes' if r['recovered'] else 'NO'} |")
+        out.append(f"| {lbl} | {r.get('phy', 'classic')} | {r['rounds']} "
+                   f"| {'yes' if r['recovered'] else 'NO'} |")
     return "\n".join(out)
 
 

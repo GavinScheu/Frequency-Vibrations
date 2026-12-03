@@ -71,6 +71,7 @@ class PakeSession:
         self._inbound = None
         self._session_key = None
         self._confirmation = None
+        self._expected_peer = None
 
         initiator_id = b"FV-V2-initiator"
         responder_id = b"FV-V2-responder"
@@ -106,12 +107,15 @@ class PakeSession:
         except Exception as e:
             raise PakeError("PAKE exchange failed") from e
 
-        shared = HKDF(
+        # One HKDF call, two independent keys: the session key never doubles as
+        # the MAC key for confirmation.
+        okm = HKDF(
             algorithm=hashes.SHA256(),
-            length=32,
+            length=2 * KEY_BYTES,
             salt=self.session_id,
             info=PAKE_CONTEXT,
         ).derive(spake_key)
+        session_key, confirm_key = okm[:KEY_BYTES], okm[KEY_BYTES:]
 
         if self.initiator:
             initiator_share = self._outbound
@@ -125,14 +129,16 @@ class PakeSession:
             + initiator_share
             + responder_share
         )
-        confirmation = hmac.HMAC(shared, hashes.SHA256())
-        confirmation.update(b"confirmation" + transcript)
-        confirmation = confirmation.finalize()
+        # Each side's confirmation names its role, so a peer can't pass by
+        # echoing our own confirmation back to us (a reflection attack).
+        mine, theirs = (_INITIATOR, _RESPONDER) if self.initiator else (_RESPONDER, _INITIATOR)
+        confirmation = _confirm(confirm_key, mine, transcript)
 
-        self._session_key = shared
+        self._session_key = session_key
         self._confirmation = confirmation
+        self._expected_peer = _confirm(confirm_key, theirs, transcript)
         self._inbound = peer_share
-        return PakeResult(session_key=shared, confirmation=confirmation)
+        return PakeResult(session_key=session_key, confirmation=confirmation)
 
     def verify_confirmation(self, peer_confirmation: bytes) -> None:
         """Require the peer to prove it derived the same confirmed session key."""
@@ -142,8 +148,18 @@ class PakeSession:
             raise PakeError("malformed PAKE confirmation")
         if len(peer_confirmation) != PAKE_CONFIRMATION_BYTES:
             raise PakeError("malformed PAKE confirmation")
-        if not stdlib_hmac.compare_digest(peer_confirmation, self._confirmation):
+        if not stdlib_hmac.compare_digest(peer_confirmation, self._expected_peer):
             raise PakeError("wrong password or mismatched PAKE transcript")
+
+
+_INITIATOR = b"initiator"
+_RESPONDER = b"responder"
+
+
+def _confirm(confirm_key: bytes, role: bytes, transcript: bytes) -> bytes:
+    mac = hmac.HMAC(confirm_key, hashes.SHA256())
+    mac.update(b"confirmation:" + role + transcript)
+    return mac.finalize()
 
 
 def begin_pake(password: str | bytes, initiator: bool = True) -> PakeSession:

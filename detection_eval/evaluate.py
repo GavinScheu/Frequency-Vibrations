@@ -17,10 +17,11 @@ measurements the plan assigns Role 4:
                                       ARQ recovers a lossy / noisy link. Uses
                                       Jacob's transport layer (already in repo).
 
+                                      The noise sweep runs each transfer without
+                                      FEC (classic) and with Role 2's strong FEC
+                                      (baseline profile).
+
 What is NOT yet measurable, and is stubbed with a clear note rather than faked:
-  * Forward error correction (Role 2) is not in modem.py yet, so "FEC + ARQ
-    together" reports the ARQ half now; the FEC hook is marked and slots in once
-    Role 2 lands.
   * Physical distance/volume: simulated here as SNR. Re-run section (C)/(A)
     against real recordings for the over-the-air numbers.
 
@@ -140,25 +141,26 @@ def _transfer_with_stats(data, key, forward, reverse, max_rounds):
     return None, max_rounds, False
 
 
-def _noisy_forward(snr_db, rng):
-    import demod
-    import modem
+def _noisy_forward(snr_db, rng, profile):
+    import phy
     from common import DemodulationError, FramingError
 
     def forward(frames):
         heard = []
         for f in frames:
-            sig = synth.add_noise_at_snr(modem.modulate(f), snr_db, rng)
+            sig = phy.modulate(f, profile)
+            if snr_db is not None:
+                sig = synth.add_noise_at_snr(sig, snr_db, rng)
             try:
-                heard.append(demod.demodulate(sig))
-            except (DemodulationError, FramingError):
+                heard.append(phy.demodulate(sig, profile))
+            except (DemodulationError, FramingError):  # FecError is a FramingError
                 pass
         return heard
     return forward
 
 
 def file_transfer(max_file_bytes=2048, loss_levels=(0.0, 0.2, 0.4),
-                  noise_snrs=(None, 10, 5), seed=2026):
+                  noise_snrs=(None, 0, -8, -12), seed=2026):
     """Measure largest-intact transfer and ARQ recovery over the real modem."""
     import transport as T
 
@@ -166,7 +168,7 @@ def file_transfer(max_file_bytes=2048, loss_levels=(0.0, 0.2, 0.4),
     rng = np.random.default_rng(seed)
     results = {"largest_intact": None, "loss": [], "noise": [],
                "theoretical_max_bytes": common.MAX_FRAGMENTS * common.FRAGMENT_PAYLOAD_BYTES,
-               "fec": "not implemented in modem.py yet (Role 2); ARQ measured alone"}
+               "fec": "Reed-Solomon RS(48,32) + interleaving (baseline profile) vs none (classic)"}
 
     # Largest file reassembled intact over the lossless audio loopback.
     sizes = [s for s in (256, 512, 1024, 2048, 4096, 8192, 16384) if s <= max_file_bytes]
@@ -206,22 +208,22 @@ def file_transfer(max_file_bytes=2048, loss_levels=(0.0, 0.2, 0.4),
         results["loss"].append({"loss_fraction": loss, "rounds": rounds,
                                 "recovered": recovered})
 
-    # ARQ under acoustic noise (distance proxy); FEC would help here once added.
-    for snr in noise_snrs:
-        if snr is None:
-            forward = __import__("transport").through_audio
-        else:
-            forward = _noisy_forward(snr, rng)
-        try:
-            out, rounds, ok = _transfer_with_stats(
-                probe, key, forward=forward,
-                reverse=__import__("transport").through_audio,
-                max_rounds=common.ARQ_MAX_ROUNDS)
-            recovered = ok and out == probe
-        except Exception as exc:
-            rounds, recovered = common.ARQ_MAX_ROUNDS, False
-            print(f"[files] snr={snr}: {exc}", file=sys.stderr)
-        results["noise"].append({"snr_db": snr, "rounds": rounds, "recovered": recovered})
+    # ARQ under acoustic noise (distance proxy), without and with FEC.
+    from common import BASELINE_PROFILE, CLASSIC_PROFILE
+    import phy
+    for profile in (CLASSIC_PROFILE, BASELINE_PROFILE):
+        for snr in noise_snrs:
+            try:
+                out, rounds, ok = _transfer_with_stats(
+                    probe, key, forward=_noisy_forward(snr, rng, profile),
+                    reverse=lambda fs, p=profile: T.through_audio(fs, p),
+                    max_rounds=common.ARQ_MAX_ROUNDS)
+                recovered = ok and out == probe
+            except Exception as exc:
+                rounds, recovered = common.ARQ_MAX_ROUNDS, False
+                print(f"[files] snr={snr} {phy.profile_name(profile)}: {exc}", file=sys.stderr)
+            results["noise"].append({"snr_db": snr, "phy": phy.profile_name(profile),
+                                     "rounds": rounds, "recovered": recovered})
 
     return results
 
@@ -275,10 +277,10 @@ def format_report(report) -> str:
             out.append(f"| {r['loss_fraction']*100:.0f}% | {r['rounds']} "
                        f"| {'yes' if r['recovered'] else 'NO'} |")
         out.append("")
-        out.append("| Acoustic SNR | ARQ rounds | Recovered |")
-        out.append("|---|---:|---|")
+        out.append("| Acoustic SNR | PHY | ARQ rounds | Recovered |")
+        out.append("|---|---|---:|---|")
         for r in f["noise"]:
-            out.append(f"| {_snr(r['snr_db'])} | {r['rounds']} "
+            out.append(f"| {_snr(r['snr_db'])} | {r.get('phy', 'classic')} | {r['rounds']} "
                        f"| {'yes' if r['recovered'] else 'NO'} |")
         out.append("")
     return "\n".join(out)

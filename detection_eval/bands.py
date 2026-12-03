@@ -5,11 +5,9 @@ A single place that names the signalling "profiles" this project can use, so the
 detector and the evaluation campaign agree on them and so the V2 near-ultrasonic
 band slots in without editing either.
 
-This is deliberately standalone: it restates the V1 numbers it needs from the
-shared `common.py` (SAMPLE_RATE, F0/F1, SYMBOL_SECONDS, PREAMBLE_BITS, SYNC_BYTE)
-rather than changing anything there. When Role 2 lands the real negotiable
-parameter set in `common.py`, the only edit needed here is to point PROFILES at
-it; nothing in the detector or evaluator changes.
+The tones and symbol durations come from the negotiable parameter set in
+`common.py` (TONE_HZ, SYMBOL_RATE_SECONDS), so the detector and evaluator always
+match what phy.py actually transmits.
 
 A "profile" is one concrete PHY setting: a pair of FSK tones and a symbol
 duration. V1 is binary FSK, so a profile carries exactly two tones; the
@@ -29,12 +27,13 @@ for _p in (_ROOT, _HERE):
         sys.path.insert(0, _p)
 
 from common import (  # noqa: E402  (after the sys.path bootstrap)
-    F0,
-    F1,
     PREAMBLE_BITS,
     SAMPLE_RATE,
-    SYMBOL_SECONDS,
+    SYMBOL_RATE_SECONDS,
     SYNC_BYTE,
+    TONE_HZ,
+    SymbolRate,
+    TonePair,
 )
 
 # --------------------------------------------------------------------------- #
@@ -82,16 +81,17 @@ class Profile:
 
 
 # --------------------------------------------------------------------------- #
-# The profiles. V1_AUDIBLE is the live system today and is derived straight    #
-# from common.py so it can never drift from it. The rest mirror the V2 plan's  #
-# "negotiable parameter set" (faster symbol rate, a near-ultrasonic pair) so   #
-# the detector and evaluator can be exercised against them now, before Role 2  #
-# implements negotiation.                                                      #
+# The profiles: every tone pair x symbol rate phy.py can negotiate (FEC doesn't #
+# change the waveform's signature, so it isn't part of a detection profile).    #
 # --------------------------------------------------------------------------- #
-V1_AUDIBLE = Profile("v1-audible", (float(F0), float(F1)), SYMBOL_SECONDS)
-AUDIBLE_FAST = Profile("audible-fast", (float(F0), float(F1)), 0.005)
-NEAR_ULTRASONIC = Profile("near-ultrasonic", (17000.0, 19000.0), SYMBOL_SECONDS)
-NEAR_ULTRASONIC_FAST = Profile("near-ultrasonic-fast", (17000.0, 19000.0), 0.005)
+def _profile(name: str, tone_pair: TonePair, rate: SymbolRate) -> Profile:
+    return Profile(name, tuple(float(f) for f in TONE_HZ[tone_pair]), SYMBOL_RATE_SECONDS[rate])
+
+
+V1_AUDIBLE = _profile("v1-audible", TonePair.AUDIBLE, SymbolRate.SLOW)
+AUDIBLE_FAST = _profile("audible-fast", TonePair.AUDIBLE, SymbolRate.FAST)
+NEAR_ULTRASONIC = _profile("near-ultrasonic", TonePair.NEAR_ULTRASONIC, SymbolRate.SLOW)
+NEAR_ULTRASONIC_FAST = _profile("near-ultrasonic-fast", TonePair.NEAR_ULTRASONIC, SymbolRate.FAST)
 
 PROFILES = {
     p.name: p

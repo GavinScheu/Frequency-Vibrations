@@ -59,30 +59,43 @@ python receive.py --key key.bin --from-wav msg.wav                  # decode a W
 | `[discarded: corrupted header]` | Bad header CRC or a length outside 28..512 |
 | `[discarded: failed authentication]` | Wrong key, or the message was altered in transit |
 
-## V2: encrypted file transfer (fragmentation + ARQ)
+## V2: password sessions and file transfer
 
-V2 moves **arbitrary binary data** (files, images — not just ≤484-byte text) over the same link. The data is split into numbered fragments, each its own authenticated frame riding the unchanged V1 stack; the receiver reassembles them in any order and, over a reverse audio channel, acknowledges what it got so the sender resends **only the missing fragments** (selective repeat).
+V2 turns the one-way link into a two-way session over one speaker and mic per
+computer. Both operators agree on a short password; no key file is copied.
 
 ```
-sendfile.py:  file → fragment → aead encrypt → frame → modulate ──► …listen for ACK/NAK, resend missing
-recvfile.py:  mic → demodulate → deframe → aead decrypt → reassemble → file ──► …send ACK/NAK
+initiator (sendfile.py / send.py --password)      responder (recvfile.py / receive.py --password)
+  PAKE handshake, 3 messages at the baseline  ◀──▶  same password -> same fresh session key
+  channel probe (one segment per tone pair/rate) ─▶ measures, picks the profile
+                                              ◀──  authenticated probe reply
+  fragments (FEC + FSK at that profile)       ───▶ reassemble in any order
+                                              ◀──  ACK, or NAK naming the missing fragments
 ```
-
-**Self-test (no hardware).** Run a whole transfer through the real FSK modem in-process to check the pipeline end to end:
 
 ```bash
-python sendfile.py photo.png --key key.bin --self-test received.png            # must match the input
-python sendfile.py photo.png --key key.bin --self-test received.png --loss 0.3 # drop 30% per burst; ARQ recovers it
+python keygen.py --password                                # prints e.g. k7qm-2x9d-4fpa-mzt3; share it in person
+python recvfile.py --out photo.png --password              # start the receiver first
+python sendfile.py photo.png --password                    # then send (both prompt for the password)
+python receive.py --password  /  python send.py "hi" --password   # same flow for one text message
 ```
 
-**Live (over the air).** Role-symmetric CLIs — each side both transmits and listens on the reverse channel:
+- `--key key.bin` instead of `--password` skips the handshake (pre-shared key).
+- `--phy auto` (default) negotiates with the probe; a fixed profile (`classic`,
+  `baseline`, `ultrasonic-fast-light`, …) skips it. Both sides must match.
+- `$FV_PASSWORD` supplies the password non-interactively (scripts, tests).
+- **No hardware:** `python sendfile.py photo.png --password --self-test out.png [--loss 0.3]`
+  runs both ends in-process through the real modem and the same session code.
 
-```bash
-python recvfile.py --key key.bin --out photo.png [--device N]   # start the receiver first
-python sendfile.py photo.png --key key.bin [--device N]         # then send
-```
+The live protocol is `session.py`. Turns end on silence (3 s); each side listens
+on its negotiated profile and on the baseline, and replies in whichever profile
+it last heard, so a lost probe reply can't strand the two ends. Each fragment
+carries up to 475 bytes; one session handles files up to ~1.75 MB.
 
-> **Live over-the-air transfer is experimental and not yet validated** (milestone M4 — needs two machines, mic + speaker, and integrates with Role 2's FEC and Role 1's PAKE session key). The transport layer itself (fragmentation, reassembly, ARQ, the reverse channel) is fully covered hardware-free by `tests/test_transport.py`. Each fragment carries up to **475 payload bytes**; a single session handles files up to ~1.75 MB (larger files need windowed ARQ, not yet built).
+> **Over the air is not yet validated (M4).** Every protocol path, including
+> lost handshake, probe, reply and ACK messages, is tested in loopback
+> (`tests/test_session.py`, `tests/test_cli_v2.py`); `AudioLink`'s sounddevice
+> plumbing and the probe thresholds still need a two-machine run.
 
 ## Heads-up for teammates (V2 transport)
 
@@ -118,8 +131,11 @@ responder.verify_confirmation(initiator_result.confirmation)
 
 Each call produces a fresh 32-byte session key. Wrong passwords or mismatched
 handshake transcripts fail the confirmation step and must prevent the data
-phase. The key is passed directly to `aead.encrypt_bytes` and
-`aead.decrypt_bytes`; it is not persisted or printed.
+phase. Each side's confirmation is labelled with its role, so echoing a peer's
+own confirmation back fails, and the confirmation MAC key is separate from the
+session key. The key is passed directly to `aead.encrypt_bytes` and
+`aead.decrypt_bytes`; it is not persisted or printed. `session.py` carries the
+messages over audio (wire format: `HandshakeStep` in `common.py`).
 
 ### Role 2: PHY — FEC, interleaving, adaptive modulation
 
