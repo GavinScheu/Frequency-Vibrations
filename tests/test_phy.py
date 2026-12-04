@@ -255,3 +255,49 @@ def test_v1_demod_follows_clock_drift():
     f = frame(np.random.default_rng(2).bytes(MAX_BODY))   # 41 s
     for ppm in (-400, 400):
         assert demod.demodulate(clock_skew(modem.modulate(f), ppm)) == f
+
+
+# --------------------------------------------------------------------------- #
+# One lost or zero-filled audio buffer (fourth live test, Windows receiver)    #
+# --------------------------------------------------------------------------- #
+def _slipped(f, profile, cut_at, zeros=0, drop=0):
+    """Modulate ``f``, then at ``cut_at`` (fraction of the audio) insert
+    ``zeros`` zero samples or remove ``drop`` samples, as a glitching driver does."""
+    x = phy.modulate(f, profile)
+    i = int(len(x) * cut_at)
+    return np.concatenate([x[:i], np.zeros(zeros, np.float32), x[i + drop:]])
+
+
+@pytest.mark.parametrize("cut_at", [0.3, 0.6])
+@pytest.mark.parametrize("glitch, slip", [({"drop": 480}, -1), ({"drop": 490}, -1), ({"zeros": 480}, 1)])
+def test_one_lost_or_zero_filled_buffer_is_repaired(glitch, slip, cut_at):
+    """Live captures lost or zero-filled single 10 ms buffers: one whole baseline
+    symbol, so the bits stayed crisp but shifted and every RS block failed."""
+    f = frame(np.random.default_rng(3).bytes(334))
+    audio = awgn(_slipped(f, BASELINE_PROFILE, cut_at, **glitch), 15)
+    rec = phy.receive(audio, BASELINE_PROFILE)
+    assert rec.frame == f and rec.slip == slip and rec.corrected <= 2
+    bits = phy.frame_bits(f, BASELINE_PROFILE)
+    expected_end = int(SAMPLE_RATE * 0.5) + len(bits) * BASELINE_PROFILE.samples_per_symbol + slip * 480
+    assert abs(rec.end - expected_end) <= 16
+
+
+def test_a_slip_near_the_end_needs_no_repair():
+    """Only the last few bytes shift, which plain RS corrects."""
+    f = frame(np.random.default_rng(3).bytes(334))
+    rec = phy.receive(_slipped(f, BASELINE_PROFILE, 0.95, drop=480), BASELINE_PROFILE)
+    assert rec.frame == f and rec.slip == 0
+
+
+def test_clean_frames_report_no_slip():
+    f = frame(os.urandom(100))
+    assert phy.receive(phy.modulate(f, BASELINE_PROFILE), BASELINE_PROFILE).slip == 0
+
+
+def test_two_slips_still_fail_cleanly():
+    f = frame(np.random.default_rng(4).bytes(334))
+    once = _slipped(f, BASELINE_PROFILE, 0.4, drop=480)
+    i = int(len(once) * 0.8)
+    twice = np.concatenate([once[:i], once[i + 480:]])
+    with pytest.raises(FramingError):
+        phy.receive(twice, BASELINE_PROFILE)

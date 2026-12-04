@@ -249,6 +249,7 @@ class Reception:
     frame: bytes        # header + body, FEC-corrected
     end: int            # sample index just past the frame's last symbol
     corrected: int      # bytes Reed-Solomon repaired (always 0 for FecLevel.NONE)
+    slip: int = 0       # +1: an extra symbol was dropped, -1: a lost one restored
 
 
 def receive(samples, profile: PhyProfile = BASELINE_PROFILE, *, start: int = 0) -> Reception:
@@ -266,8 +267,55 @@ def receive(samples, profile: PhyProfile = BASELINE_PROFILE, *, start: int = 0) 
     length = parse_header(header)
 
     n = fec.body_coded_bytes(length, profile.fec)
-    body, fixed_b = fec.decode_body(reader.read_bytes(n), length, profile.fec)
-    return Reception(header + body, reader.position, fixed_h + fixed_b)
+    e0, e1 = reader.energies(8 * n)
+    bits = (e1 > e0).astype(np.uint8)
+    end = reader.position
+    try:
+        body, fixed_b = fec.decode_body(np.packbits(bits).tobytes(), length, profile.fec)
+        return Reception(header + body, end, fixed_h + fixed_b)
+    except FramingError:  # FecError
+        if profile.fec == FecLevel.NONE:
+            raise
+    try:
+        e0, e1 = reader.energies(8)   # the symbols just past the frame, for a dropped extra one
+        bits = np.concatenate([bits, (e1 > e0).astype(np.uint8)])
+    except DemodulationError:
+        pass
+    body, fixed_b, slip = _repair_slip(bits, n, length, profile.fec)
+    return Reception(header + body, end + slip * tones.sps, fixed_h + fixed_b, slip)
+
+
+def _repair_slip(bits: np.ndarray, n: int, length: int, level: FecLevel) -> tuple[bytes, int, int]:
+    """Decode a body whose symbol stream gained or lost one whole symbol.
+
+    Live captures on Windows lost or zero-filled single 10 ms audio buffers.
+    At the baseline rate that is exactly one symbol, and every tone has whole
+    cycles per symbol, so the bits after it stay crisp but shifted by one;
+    SymbolReader can't see it and every RS block fails. Re-aligning at each
+    byte boundary in turn (dropping one symbol, or restoring a lost one as a
+    0) leaves one bad byte, which RS corrects. Boundaries a little before the
+    true slip also decode, but by spending RS capacity on the bytes in
+    between, so the one needing the fewest corrections wins. A wrong guess
+    fails RS; a frame that slipped twice still raises FecError and is resent
+    by ARQ. A miscorrection would still fail the AES-GCM tag.
+    """
+    best, last = None, None
+    for j in range(n):
+        p = 8 * j
+        candidates = [(-1, np.insert(bits, p, 0))]
+        if len(bits) > 8 * n:
+            candidates.insert(0, (1, np.delete(bits, p)))
+        for slip, shifted in candidates:
+            try:
+                body, fixed = fec.decode_body(np.packbits(shifted[:8 * n]).tobytes(), length, level)
+            except FramingError as e:
+                last = e
+                continue
+            if best is None or fixed < best[1]:
+                best = (body, fixed, slip)
+    if best is None:
+        raise last
+    return best
 
 
 def demodulate(samples, profile: PhyProfile = BASELINE_PROFILE) -> bytes:
