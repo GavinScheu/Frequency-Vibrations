@@ -2,6 +2,7 @@
 end to end over LoopbackLink, with individual transmissions lost on purpose."""
 
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -344,3 +345,23 @@ def test_zero_gaps_counts_only_dropouts_inside_a_transmission():
     glitch = np.concatenate([quiet, tone[:24000], np.zeros(480, np.float32), tone[24000:], quiet])
     assert S.zero_gaps(glitch, 0.003) == 1
     assert S.zero_gaps(np.concatenate([quiet, tone, quiet]), 0.003) == 0
+
+
+def test_loopback_timeouts_do_not_count_the_peers_computing_time():
+    """Windows run of the suite: a slower CPU made the peer's demodulation
+    outlast the loopback timeouts. Only idle time counts, as over the air."""
+    a, b = S.LoopbackLink.pair()
+
+    def slow_peer():
+        end = time.perf_counter() + 1.0
+        while time.perf_counter() < end:   # 1 s of CPU work, e.g. demodulating
+            pass
+        b.transmit(np.ones(10, np.float32))
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(slow_peer)
+        assert a.capture(timeout=0.3) is not None
+
+    start = time.monotonic()
+    assert a.capture(timeout=0.3) is None   # an idle peer still times out on time
+    assert time.monotonic() - start < 1.0

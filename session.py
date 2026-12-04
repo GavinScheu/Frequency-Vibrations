@@ -115,10 +115,24 @@ class LoopbackLink:
             self.outbox.put(heard)
 
     def capture(self, timeout: float):
-        try:
-            return self.inbox.get(timeout=timeout)
-        except queue.Empty:
-            return None
+        """The next transmission, or None after ``timeout`` seconds of idle time.
+
+        Over the air the timeouts cover silence; here they would also cover the
+        other thread's demodulation, so a slow machine timed out where a fast
+        one didn't (Windows run of the suite). Wall time during which the
+        process was busy on the CPU is therefore not counted.
+        """
+        idle, wall, cpu = 0.0, time.monotonic(), time.process_time()
+        while True:
+            try:
+                return self.inbox.get(timeout=min(0.05, max(timeout - idle, 0.001)))
+            except queue.Empty:
+                pass
+            now_wall, now_cpu = time.monotonic(), time.process_time()
+            idle += max(0.0, (now_wall - wall) - (now_cpu - cpu))
+            wall, cpu = now_wall, now_cpu
+            if idle >= timeout:
+                return None
 
 
 def rms(block: np.ndarray) -> float:
