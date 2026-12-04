@@ -151,6 +151,24 @@ def noise_floor(blocks, percentile: float = 20) -> float:
     return float(np.percentile([band_level(b) for b in blocks], percentile))
 
 
+def zero_gaps(samples: np.ndarray, level: float, min_run: int = 64, side: int = 240) -> int:
+    """Runs of at least ``min_run`` exactly-zero samples with signal above
+    ``level`` (rms) on both sides. The audio driver produces those when it
+    zero-fills a lost buffer mid-transmission (seen on Windows: 480 zeros, one
+    whole symbol at the baseline rate). Quiet room audio can also quantize to
+    long zero runs, but not in the middle of a transmission."""
+    x = np.asarray(samples, dtype=np.float64)
+    zero = np.concatenate([[False], x == 0, [False]])
+    edges = np.flatnonzero(np.diff(zero.astype(np.int8)))
+    count = 0
+    for start, stop in zip(edges[::2], edges[1::2]):
+        if stop - start >= min_run:
+            before, after = x[max(0, start - side):start], x[stop:stop + side]
+            if len(before) and len(after) and min(rms(before), rms(after)) > level:
+                count += 1
+    return count
+
+
 class Gate:
     """Cuts a continuous stream of blocks into transmissions by energy.
 
@@ -235,6 +253,7 @@ class AudioLink:
         self._muted = False
         self._stream = None
         self.gate = None
+        self._overflows = 0
 
     def __enter__(self):
         import sounddevice as sd
@@ -263,6 +282,8 @@ class AudioLink:
             self._stream = None
 
     def _callback(self, indata, frames, time_info, status):
+        if status.input_overflow:
+            self._overflows += 1
         if not self._muted:
             self._q.put(indata[:, 0].copy())
 
@@ -318,6 +339,10 @@ class AudioLink:
         note = f"[capture] {len(samples) / SAMPLE_RATE:.1f} s, rms={level:.4f}, peak={peak:.2f}"
         if peak >= 0.99:
             note += "  (CLIPPING: turn the sender's volume or this mic's input down)"
+        gaps = zero_gaps(samples, self.gate.threshold)
+        overflows, self._overflows = self._overflows, 0
+        if gaps or overflows:
+            note += f"  (AUDIO GLITCH: {overflows} input overflow(s), {gaps} zero-filled gap(s))"
         if self.save_dir:
             from modem import write_wav
 

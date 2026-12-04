@@ -336,3 +336,11 @@ def test_gate_ignores_low_frequency_thumps_but_hears_our_tones():
     assert len(feed_all(gate, quiet + tone + quiet)) == 1
     assert S.band_level(tone[0]) == pytest.approx(S.rms(tone[0]), rel=0.05)
     assert S.band_level(thump[0]) < 0.01 * S.rms(thump[0])
+
+
+def test_zero_gaps_counts_only_dropouts_inside_a_transmission():
+    tone = (0.1 * np.sin(2 * np.pi * 2000 * np.arange(48000) / SAMPLE_RATE)).astype(np.float32)
+    quiet = np.zeros(4800, np.float32)                     # quantized room silence
+    glitch = np.concatenate([quiet, tone[:24000], np.zeros(480, np.float32), tone[24000:], quiet])
+    assert S.zero_gaps(glitch, 0.003) == 1
+    assert S.zero_gaps(np.concatenate([quiet, tone, quiet]), 0.003) == 0
