@@ -240,3 +240,45 @@ def test_whole_session_over_two_drifting_sound_cards():
                                         reverse=lambda x: clock_skew(x, -263), data=data)
     assert sent and received == data
     assert s_a.profile == s_b.profile == NEGOTIATED
+
+
+# --------------------------------------------------------------------------- #
+# Second live test: miscalibrated gate cut the reply short; retry talked over it #
+# --------------------------------------------------------------------------- #
+def test_noise_floor_ignores_a_keystroke_during_calibration():
+    room = blocks(1, 0.006, seed=3)
+    room[10:13] = blocks(0.07, 0.2, seed=4)   # the Enter key
+    plain = float(np.sqrt(np.mean(np.concatenate(room) ** 2)))
+    assert plain > 0.02                         # what the old calibration saw
+    assert S.noise_floor(room) == pytest.approx(0.006, rel=0.15)
+
+
+def test_gate_stays_open_while_a_weak_signal_dips_below_threshold():
+    """A reply hovering around the threshold must come out as one capture."""
+    signal = blocks(2, 0.06, seed=5) + blocks(1, 0.035, seed=6) + blocks(2, 0.06, seed=7)
+    stream = blocks(0.5, 0.006) + signal + blocks(1.5, 0.006)
+    assert len(feed_all(S.Gate(threshold=0.043), stream)) == 1
+    assert len(feed_all(S.Gate(threshold=0.043, release=1.0), stream)) == 2   # the old behaviour
+
+
+def _link_with(stream, threshold=0.02):
+    link = S.AudioLink(verbose=False)
+    link.gate = S.Gate(threshold)
+    for b in stream:
+        link._q.put(b)
+    return link
+
+
+def test_listen_before_talk_waits_out_the_other_sides_transmission():
+    busy, quiet = blocks(2, 0.1, seed=8), blocks(2, 0.005, seed=9)
+    link = _link_with(busy + quiet)
+    link._wait_for_quiet()
+    consumed = len(busy) + len(quiet) - link._q.qsize()
+    quiet_needed = int(np.ceil(link.QUIET_BEFORE_TALK * SAMPLE_RATE / BLOCK))
+    assert consumed == len(busy) + quiet_needed
+
+
+def test_listen_before_talk_is_quick_on_a_quiet_channel():
+    link = _link_with(blocks(2, 0.005, seed=10))
+    link._wait_for_quiet()
+    assert link._q.qsize() == len(blocks(2, 0.005)) - int(np.ceil(link.QUIET_BEFORE_TALK * SAMPLE_RATE / BLOCK))

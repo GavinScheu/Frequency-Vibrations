@@ -121,17 +121,34 @@ class LoopbackLink:
             return None
 
 
+def rms(block: np.ndarray) -> float:
+    return float(np.sqrt(np.mean(block ** 2))) if len(block) else 0.0
+
+
+def noise_floor(blocks, percentile: float = 20) -> float:
+    """Room noise level from the quieter blocks of a calibration window.
+
+    A plain average lets one keystroke or cough inflate it: in the first live
+    test the Enter key pushed it from 0.006 to 0.014, the gate opened only at
+    0.043, and a 0.04 reply was cut off after 4 s.
+    """
+    return float(np.percentile([rms(b) for b in blocks], percentile))
+
+
 class Gate:
     """Cuts a continuous stream of blocks into transmissions by energy.
 
     feed(block) returns a finished transmission's samples (including a short
     pre-roll so the opening isn't clipped), or None while idle or mid-transmission.
-    Bursts with less than ``min_hot_seconds`` of signal are discarded as clicks.
+    A transmission opens above ``threshold`` but stays open down to
+    ``threshold * release``, so a signal hovering near the threshold isn't cut
+    in pieces. Bursts with less than ``min_hot_seconds`` of signal are
+    discarded as clicks.
     """
 
     def __init__(self, threshold: float, hang_seconds=0.8, max_seconds=75.0,
-                 preroll_seconds=0.3, min_hot_seconds=0.15):
-        self.threshold = threshold
+                 preroll_seconds=0.3, min_hot_seconds=0.15, release=0.6):
+        self.threshold, self.release = threshold, release
         self.hang, self.max, self.min_hot = hang_seconds, max_seconds, min_hot_seconds
         self.preroll_seconds = preroll_seconds
         self.reset()
@@ -148,7 +165,8 @@ class Gate:
 
     def feed(self, block: np.ndarray):
         seconds = len(block) / SAMPLE_RATE
-        hot = float(np.sqrt(np.mean(block ** 2))) > self.threshold if len(block) else False
+        level = rms(block)
+        hot = level > (self.threshold * self.release if self._working else self.threshold)
 
         if not self._working:
             if not hot:
@@ -182,12 +200,15 @@ class AudioLink:
 
     The mic is muted while we transmit, so a side never captures its own
     playback; capture() reads the stream through a Gate calibrated on the
-    first second of room noise.
+    first second of room noise. Before transmitting, it waits until the
+    channel has been quiet for QUIET_BEFORE_TALK seconds, so a side that
+    gave up on a garbled reply can't start talking over the rest of it.
     """
 
     BLOCKSIZE = 1024
     GATE_MULTIPLIER = 3.0
     GATE_MIN_RMS = 1e-3
+    QUIET_BEFORE_TALK = 0.5
 
     def __init__(self, device=None, timing=AUDIO_TIMING, gap_seconds=TURN_GAP_SECONDS, verbose=True,
                  save_dir=None):
@@ -207,7 +228,7 @@ class AudioLink:
                                       callback=self._callback)
         self._stream.start()
         room = [self._q.get(timeout=2.0) for _ in range(int(SAMPLE_RATE / self.BLOCKSIZE))]
-        floor = max(float(np.sqrt(np.mean(np.concatenate(room) ** 2))), self.GATE_MIN_RMS)
+        floor = max(noise_floor(room), self.GATE_MIN_RMS)
         max_seconds = max(phy.max_frame_seconds(BASELINE_PROFILE), probe.probe_seconds()) + 5
         self.gate = Gate(floor * self.GATE_MULTIPLIER, max_seconds=max_seconds)
         if self.save_dir:
@@ -232,6 +253,7 @@ class AudioLink:
     def transmit(self, samples: np.ndarray) -> None:
         import sounddevice as sd
 
+        self._wait_for_quiet()
         self.log(f"[transmit] {len(samples) / SAMPLE_RATE:.1f} s")
         self._muted = True
         try:
@@ -243,6 +265,22 @@ class AudioLink:
                 self._q.get_nowait()
             self.gate.reset()
             self._muted = False
+
+    def _wait_for_quiet(self) -> None:
+        """Listen before talk: return once QUIET_BEFORE_TALK seconds in a row
+        stay under the gate threshold (or after gate.max seconds regardless)."""
+        quiet, start = 0.0, time.monotonic()
+        while quiet < self.QUIET_BEFORE_TALK and time.monotonic() - start < self.gate.max:
+            try:
+                block = self._q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            seconds = len(block) / SAMPLE_RATE
+            quiet = quiet + seconds if rms(block) <= self.gate.threshold else 0.0
+        waited = time.monotonic() - start
+        if waited > self.QUIET_BEFORE_TALK + 0.25:
+            self.log(f"[wait] channel busy; waited {waited:.1f} s for quiet")
+        self.gate.reset()
 
     def capture(self, timeout: float):
         deadline = time.monotonic() + timeout
