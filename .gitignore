@@ -18,3 +18,9 @@ __pycache__/
 .DS_Store
 
 make_test_messages.py
+# Live-test artifacts: captures contain room audio
+caps/
+win-caps/
+*-caps/
+test_message*.txt
+got.*

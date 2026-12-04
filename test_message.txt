@@ -1,7 +1,0 @@
-Frequency-Vibrations live test message
-01 The quick brown fox jumps over the lazy dog.
-02 0123456789 abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ
-03 Punctuation: !@#$%^&*()-_=+[]{};:'",.<>/?
-04 Unicode: café, naïve, 你好, ✓
-05 If you can read every line intact, the link works.
-END
