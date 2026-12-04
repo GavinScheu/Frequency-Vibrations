@@ -282,3 +282,57 @@ def test_listen_before_talk_is_quick_on_a_quiet_channel():
     link = _link_with(blocks(2, 0.005, seed=10))
     link._wait_for_quiet()
     assert link._q.qsize() == len(blocks(2, 0.005)) - int(np.ceil(link.QUIET_BEFORE_TALK * SAMPLE_RATE / BLOCK))
+
+
+# --------------------------------------------------------------------------- #
+# Third live test: the file was complete, but noise during the wait for       #
+# resends kept the receiver going and Ctrl-C landed before it was saved        #
+# --------------------------------------------------------------------------- #
+def test_receiver_hands_over_the_file_before_waiting_for_resends():
+    a, b = S.LoopbackLink.pair()
+    key = os.urandom(32)
+    events = []
+
+    def responder():
+        s = S.Session(key, BASELINE_PROFILE)
+        return S.receive_file(b, s, log=events.append, on_complete=lambda d: events.append(("saved", d)))
+
+    data = os.urandom(300)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(responder)
+        assert S.send_file(a, S.Session(key, BASELINE_PROFILE), data)
+        assert future.result() == data
+    saved_at = next(i for i, e in enumerate(events) if isinstance(e, tuple))
+    assert events[saved_at] == ("saved", data)
+    assert saved_at == len(events) - 1   # nothing after it: no spurious re-ACK
+
+
+def test_noise_after_the_ack_does_not_trigger_a_re_ack():
+    a, b = S.LoopbackLink.pair()
+    key = os.urandom(32)
+    data = os.urandom(200)
+    sent_by_receiver = []
+    b_transmit = b.transmit
+    b.transmit = lambda x: (sent_by_receiver.append(len(x)), b_transmit(x))
+
+    def noisy_sender():
+        assert S.send_file(a, S.Session(key, BASELINE_PROFILE), data)
+        a.transmit(np.random.default_rng(0).normal(0, 0.3, SAMPLE_RATE).astype(np.float32))  # a bump
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(noisy_sender)
+        assert S.receive_file(b, S.Session(key, BASELINE_PROFILE)) == data
+        future.result()
+    assert len(sent_by_receiver) == 1   # exactly one ACK
+
+
+def test_gate_ignores_low_frequency_thumps_but_hears_our_tones():
+    t = np.arange(BLOCK) / SAMPLE_RATE
+    thump = [(0.4 * np.sin(2 * np.pi * 120 * t)).astype(np.float32)] * 20       # loud, 120 Hz
+    tone = [(0.05 * np.sin(2 * np.pi * 2000 * t)).astype(np.float32)] * 20      # quiet, 2 kHz
+    quiet = blocks(1.5, 0.002)
+    gate = S.Gate(threshold=0.02)
+    assert feed_all(gate, quiet + thump + quiet) == []
+    assert len(feed_all(gate, quiet + tone + quiet)) == 1
+    assert S.band_level(tone[0]) == pytest.approx(S.rms(tone[0]), rel=0.05)
+    assert S.band_level(thump[0]) < 0.01 * S.rms(thump[0])

@@ -89,12 +89,18 @@ def _receive_v2(device) -> int:
     from decoder import sanitize
     import session
 
+    shown = []
+
+    def show(data: bytes) -> None:
+        print(timestamped(sanitize(data.decode("utf-8", errors="replace"))), flush=True)
+        shown.append(True)
+
     try:
         password = session.read_password()
         with session.AudioLink(device=device) as link:
             print("[listening] waiting for the sender; Ctrl-C to stop")
             s, link = session.respond(link, password)
-            data = session.receive_file(link, s)
+            session.receive_file(link, s, on_complete=show)
     except PakeError:
         print("error: handshake failed (wrong password?)", file=sys.stderr)
         return 1
@@ -102,9 +108,10 @@ def _receive_v2(device) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
+        if shown:
+            return 0  # the message was already printed
         print("\n[stopped]", file=sys.stderr)
         return 1
-    print(timestamped(sanitize(data.decode("utf-8", errors="replace"))))
     return 0
 
 

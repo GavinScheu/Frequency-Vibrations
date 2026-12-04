@@ -125,6 +125,22 @@ def rms(block: np.ndarray) -> float:
     return float(np.sqrt(np.mean(block ** 2))) if len(block) else 0.0
 
 
+GATE_LOW_HZ = 1000  # every tone we send is >= 2000 Hz
+
+
+def band_level(block: np.ndarray) -> float:
+    """RMS of the block above GATE_LOW_HZ. Bumps, footsteps and speech rumble
+    live below it (a handled laptop in the third live test was 76% < 500 Hz),
+    so they can't open the gate or hold it open."""
+    n = len(block)
+    if not n:
+        return 0.0
+    window = np.hanning(n)  # without it a loud low tone leaks ~3% of its level upward
+    spectrum = np.fft.rfft(block * window)
+    spectrum[: int(np.ceil(GATE_LOW_HZ * n / SAMPLE_RATE))] = 0
+    return float(np.sqrt(2 * np.sum(np.abs(spectrum) ** 2) / np.sum(window ** 2) / n))
+
+
 def noise_floor(blocks, percentile: float = 20) -> float:
     """Room noise level from the quieter blocks of a calibration window.
 
@@ -132,7 +148,7 @@ def noise_floor(blocks, percentile: float = 20) -> float:
     test the Enter key pushed it from 0.006 to 0.014, the gate opened only at
     0.043, and a 0.04 reply was cut off after 4 s.
     """
-    return float(np.percentile([rms(b) for b in blocks], percentile))
+    return float(np.percentile([band_level(b) for b in blocks], percentile))
 
 
 class Gate:
@@ -165,7 +181,7 @@ class Gate:
 
     def feed(self, block: np.ndarray):
         seconds = len(block) / SAMPLE_RATE
-        level = rms(block)
+        level = band_level(block)
         hot = level > (self.threshold * self.release if self._working else self.threshold)
 
         if not self._working:
@@ -276,7 +292,7 @@ class AudioLink:
             except queue.Empty:
                 continue
             seconds = len(block) / SAMPLE_RATE
-            quiet = quiet + seconds if rms(block) <= self.gate.threshold else 0.0
+            quiet = quiet + seconds if band_level(block) <= self.gate.threshold else 0.0
         waited = time.monotonic() - start
         if waited > self.QUIET_BEFORE_TALK + 0.25:
             self.log(f"[wait] channel busy; waited {waited:.1f} s for quiet")
@@ -564,9 +580,14 @@ def send_file(link, session: Session, data: bytes, log=None) -> bool:
     return False
 
 
-def receive_file(link, session: Session, log=None) -> bytes:
+def receive_file(link, session: Session, log=None, on_complete=None) -> bytes:
     """Receive one message, replying with ACK/NAK at the end of each sender turn.
-    Raises TransportError if nothing arrives within timing.first_contact."""
+
+    ``on_complete(data)`` runs the moment every fragment is in, before the
+    wait for resends below, so the caller can save the file even if that wait
+    is interrupted. Raises TransportError if nothing arrives within
+    timing.first_contact.
+    """
     log = log or (lambda msg: None)
     receiver = transport.ArqReceiver(session.key)
     timing = link.timing
@@ -583,15 +604,34 @@ def receive_file(link, session: Session, log=None) -> bytes:
         if receiver.complete():
             break
 
-    # The sender may miss our ACK and resend; answer each resend until it goes quiet.
+    data = receiver.data()
+    log(f"[done] received {len(data)} bytes")
+    if on_complete is not None:
+        on_complete(data)
+
+    # The sender may have missed our ACK and resend. Answer only an actual
+    # resent fragment of this message (never noise), a bounded number of times.
     for _ in range(ARQ_MAX_ROUNDS):
-        if listen(link, timing.reply, session.listen_profiles) is None:
+        heard = listen(link, timing.reply, session.listen_profiles)
+        if heard is None:
             break
+        if not _is_resend(heard, receiver):
+            continue
         while listen(link, timing.end_of_turn, session.listen_profiles) is not None:
             pass
+        log("[resend] the sender missed our ACK; acknowledging again")
         send_frame(link, receiver.reply(), BASELINE_PROFILE)
-    log(f"[done] received {len(receiver.data())} bytes")
-    return receiver.data()
+    return data
+
+
+def _is_resend(heard: Heard, receiver: transport.ArqReceiver) -> bool:
+    if heard.frame is None:
+        return False
+    try:
+        frag = transport.parse_fragment(heard.frame, receiver.key)
+    except (FramingError, DecryptionError, TransportError):
+        return False
+    return frag.frame_type == FrameType.DATA_FRAGMENT and frag.msg_id == receiver.msg_id
 
 
 # --------------------------------------------------------------------------- #
