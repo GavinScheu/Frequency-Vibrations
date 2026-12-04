@@ -33,7 +33,7 @@ def main(argv=None) -> int:
         return 1
 
     try:
-        with session.AudioLink(device=args.device) as link:
+        with session.AudioLink(device=args.device, save_dir=args.save_captures) as link:
             print("[listening] waiting for the sender; Ctrl-C to stop")
             s, link = session.respond(link, password, key=key, profile=profile)
             print(f"phy {phy.profile_name(s.profile)}")

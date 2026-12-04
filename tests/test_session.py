@@ -140,6 +140,22 @@ def test_lost_probe_reply_leaves_sides_on_different_profiles_but_still_works():
     assert s_a.profile == BASELINE_PROFILE and s_b.profile == NEGOTIATED
 
 
+def test_receiver_speaker_without_near_ultrasonic_still_acks():
+    """Regression (first live test): the probe measures only A -> B. When B's
+    speaker can't reproduce 17-19 kHz, ACKs sent at the negotiated profile never
+    reached A, which resent the file for all 8 ARQ rounds. Replies now go at
+    the baseline."""
+    def no_near_ultrasonic(x):
+        spectrum = np.fft.rfft(x)
+        spectrum[np.fft.rfftfreq(len(x), 1 / SAMPLE_RATE) > 15000] = 0
+        return np.fft.irfft(spectrum, len(x)).astype(np.float32)
+
+    data = os.urandom(900)
+    sent, s_a, received, _ = run_pair(reverse=no_near_ultrasonic, data=data)
+    assert s_a.profile == NEGOTIATED   # the forward path really is near-ultrasonic
+    assert sent and received == data
+
+
 def test_lost_ack_is_answered_again():
     data = os.urandom(600)
     sent, _, received, _ = run_pair(reverse=drop_nth(3), data=data)
@@ -213,3 +229,14 @@ def test_gate_captures_a_real_frame_that_decodes():
     found = feed_all(gate, [signal[i:i + BLOCK] for i in range(0, len(signal), BLOCK)])
     assert len(found) == 1
     assert phy.demodulate(found[0], BASELINE_PROFILE) == f
+
+
+def test_whole_session_over_two_drifting_sound_cards():
+    """Both directions skewed the way the first Mac/Windows test measured."""
+    from tests.test_phy import clock_skew
+
+    data = os.urandom(1500)
+    sent, s_a, received, s_b = run_pair(forward=lambda x: clock_skew(x, 263),
+                                        reverse=lambda x: clock_skew(x, -263), data=data)
+    assert sent and received == data
+    assert s_a.profile == s_b.profile == NEGOTIATED

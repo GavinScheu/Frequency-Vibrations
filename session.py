@@ -20,10 +20,12 @@ into transmissions by an energy gate; LoopbackLink does it with queues, so the
 exact same protocol code runs end to end in tests with no hardware.
 
 Turn-taking is silence-based: a side has finished its turn once nothing new
-starts for ``timing.end_of_turn`` seconds. Every reply is sent in the profile
-the last frame arrived in, and every side listens on its session profile and
-on BASELINE_PROFILE, so a lost probe reply can't strand the two ends on
-different settings.
+starts for ``timing.end_of_turn`` seconds. The probe only measures the
+initiator -> responder direction, so only that direction uses the negotiated
+profile; everything the responder sends back (ACK/NAK) goes at
+BASELINE_PROFILE, because the reverse path (the other machine's speaker) was
+never measured. Every side listens on its session profile and on the
+baseline, so a lost probe reply can't strand the two ends either.
 """
 
 import collections
@@ -187,8 +189,11 @@ class AudioLink:
     GATE_MULTIPLIER = 3.0
     GATE_MIN_RMS = 1e-3
 
-    def __init__(self, device=None, timing=AUDIO_TIMING, gap_seconds=TURN_GAP_SECONDS, verbose=True):
+    def __init__(self, device=None, timing=AUDIO_TIMING, gap_seconds=TURN_GAP_SECONDS, verbose=True,
+                 save_dir=None):
         self.device, self.timing, self.gap, self.verbose = device, timing, gap_seconds, verbose
+        self.save_dir = save_dir
+        self._saved = 0
         self._q: "queue.Queue[np.ndarray]" = queue.Queue()
         self._muted = False
         self._stream = None
@@ -205,9 +210,14 @@ class AudioLink:
         floor = max(float(np.sqrt(np.mean(np.concatenate(room) ** 2))), self.GATE_MIN_RMS)
         max_seconds = max(phy.max_frame_seconds(BASELINE_PROFILE), probe.probe_seconds()) + 5
         self.gate = Gate(floor * self.GATE_MULTIPLIER, max_seconds=max_seconds)
-        if self.verbose:
-            print(f"[audio] noise floor rms={floor:.5f}, gate={self.gate.threshold:.5f}")
+        if self.save_dir:
+            os.makedirs(self.save_dir, exist_ok=True)
+        self.log(f"[audio] noise floor rms={floor:.5f}, gate={self.gate.threshold:.5f}")
         return self
+
+    def log(self, message: str) -> None:
+        if self.verbose:
+            print(f"{time.strftime('%H:%M:%S')} {message}", flush=True)
 
     def __exit__(self, *exc):
         if self._stream is not None:
@@ -222,6 +232,7 @@ class AudioLink:
     def transmit(self, samples: np.ndarray) -> None:
         import sounddevice as sd
 
+        self.log(f"[transmit] {len(samples) / SAMPLE_RATE:.1f} s")
         self._muted = True
         try:
             sd.play(np.asarray(samples, dtype=np.float32), SAMPLE_RATE, device=self.device)
@@ -243,9 +254,24 @@ class AudioLink:
             if block is not None:
                 samples = self.gate.feed(block)
                 if samples is not None:
+                    self._report(samples)
                     return samples
             if not self.gate.active and time.monotonic() >= deadline:
                 return None
+
+    def _report(self, samples: np.ndarray) -> None:
+        peak, level = float(np.max(np.abs(samples))), float(np.sqrt(np.mean(samples ** 2)))
+        note = f"[capture] {len(samples) / SAMPLE_RATE:.1f} s, rms={level:.4f}, peak={peak:.2f}"
+        if peak >= 0.99:
+            note += "  (CLIPPING: turn the sender's volume or this mic's input down)"
+        if self.save_dir:
+            from modem import write_wav
+
+            self._saved += 1
+            path = os.path.join(self.save_dir, f"{self._saved:03d}-{time.strftime('%H%M%S')}.wav")
+            write_wav(path, samples)
+            note += f" -> {path}"
+        self.log(note)
 
 
 # --------------------------------------------------------------------------- #
@@ -269,9 +295,17 @@ def listen(link, timeout: float, profiles) -> Heard | None:
         return None
     try:
         frame_bytes, profile = phy.demodulate_any(samples, profiles)
-    except (DemodulationError, FramingError):
+    except (DemodulationError, FramingError) as e:
+        _log(link, f"  could not decode ({e})")
         return Heard(None, None, samples)
+    _log(link, f"  decoded a {len(frame_bytes)}-byte frame at {phy.profile_name(profile)}")
     return Heard(frame_bytes, profile, samples)
+
+
+def _log(link, message: str) -> None:
+    log = getattr(link, "log", None)
+    if log is not None:
+        log(message)
 
 
 # --------------------------------------------------------------------------- #
@@ -338,6 +372,7 @@ class _Replay:
     def __init__(self, link, samples):
         self._link, self._samples = link, samples
         self.timing = link.timing
+        self.log = getattr(link, "log", None)
 
     def transmit(self, samples):
         self._link.transmit(samples)
@@ -398,11 +433,13 @@ def respond(link, password: str | None = None, *, key: bytes | None = None,
 
 def _initiator_handshake(link, password) -> bytes:
     _check_password(password)
-    for _ in range(HANDSHAKE_ATTEMPTS):
+    for attempt in range(1, HANDSHAKE_ATTEMPTS + 1):
+        _log(link, f"[handshake] attempt {attempt}/{HANDSHAKE_ATTEMPTS}: sending our share")
         pake = begin_pake(password)
         send_frame(link, handshake_frame(HandshakeStep.INITIATOR_SHARE, pake.start()), BASELINE_PROFILE)
         reply = _try_handshake(listen(link, link.timing.reply, [BASELINE_PROFILE]))
         if reply is None or reply[0] != HandshakeStep.RESPONDER_SHARE:
+            _log(link, "[handshake] no usable reply")
             continue  # lost or garbled: start over with a fresh session id
         payload = reply[1]
         share, their_confirmation = payload[:-PAKE_CONFIRMATION_BYTES], payload[-PAKE_CONFIRMATION_BYTES:]
@@ -412,6 +449,7 @@ def _initiator_handshake(link, password) -> bytes:
         except PakeError:
             send_frame(link, handshake_frame(HandshakeStep.ABORT, b""), BASELINE_PROFILE)
             raise
+        _log(link, "[handshake] password confirmed; sending our confirmation")
         send_frame(link, handshake_frame(HandshakeStep.INITIATOR_CONFIRM, result.confirmation),
                    BASELINE_PROFILE)
         return result.session_key
@@ -434,6 +472,7 @@ def _responder_handshake(link, password):
         if message is not None:
             step, payload = message
             if step == HandshakeStep.INITIATOR_SHARE:
+                _log(link, "[handshake] got the sender's share; replying")
                 pake = respond_pake(password, payload)      # (re)start on every new share
                 share = pake.start()
                 result = pake.finish(payload)
@@ -443,9 +482,12 @@ def _responder_handshake(link, password):
                 limit = waited + HANDSHAKE_ATTEMPTS * link.timing.reply
             elif step == HandshakeStep.INITIATOR_CONFIRM and pake is not None:
                 pake.verify_confirmation(payload)           # PakeError on a wrong password
+                _log(link, "[handshake] password confirmed")
                 return key, link
             elif step == HandshakeStep.ABORT and pake is not None:
                 raise PakeError("the other side rejected the handshake (wrong password?)")
+        elif heard.frame is not None and key is None:
+            _log(link, "[handshake] heard a frame, but not the sender's share")
         elif key is not None and _authenticates(heard, key):
             # Confirmation lost, but this frame is MACed under the session key,
             # which only a holder of the password could produce.
@@ -489,19 +531,17 @@ def receive_file(link, session: Session, log=None) -> bytes:
     Raises TransportError if nothing arrives within timing.first_contact."""
     log = log or (lambda msg: None)
     receiver = transport.ArqReceiver(session.key)
-    reply_profile = session.profile
     timing = link.timing
     while True:
         heard = listen(link, timing.end_of_turn if receiver.msg_id is not None else timing.first_contact,
                        session.listen_profiles)
         if heard is not None:
             if heard.frame is not None and receiver.offer(heard.frame):
-                reply_profile = heard.profile
                 log(f"[fragment] total={receiver.reasm.total} missing={len(receiver.reasm.missing())}")
             continue
         if receiver.msg_id is None:
             raise TransportError("no file arrived")
-        send_frame(link, receiver.reply(), reply_profile)  # the sender's turn is over: answer
+        send_frame(link, receiver.reply(), BASELINE_PROFILE)  # the sender's turn is over: answer
         if receiver.complete():
             break
 
@@ -511,7 +551,7 @@ def receive_file(link, session: Session, log=None) -> bytes:
             break
         while listen(link, timing.end_of_turn, session.listen_profiles) is not None:
             pass
-        send_frame(link, receiver.reply(), reply_profile)
+        send_frame(link, receiver.reply(), BASELINE_PROFILE)
     log(f"[done] received {len(receiver.data())} bytes")
     return receiver.data()
 

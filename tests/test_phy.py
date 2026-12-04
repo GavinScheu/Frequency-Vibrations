@@ -199,3 +199,59 @@ def test_max_frame_seconds():
     fast = PhyProfile(TonePair.AUDIBLE, SymbolRate.FAST, FecLevel.NONE)
     assert phy.max_frame_seconds(fast) == pytest.approx(MAX_FRAME_SECONDS / 2)
     assert phy.max_frame_seconds(BASELINE_PROFILE) > MAX_FRAME_SECONDS
+
+
+# --------------------------------------------------------------------------- #
+# Clock drift between the two sound cards (first live test measured 263 ppm)  #
+# --------------------------------------------------------------------------- #
+def clock_skew(x, ppm):
+    """Band-limited resample, as if the receiver's clock ran ``ppm`` fast."""
+    m = int(round(len(x) / (1 + ppm * 1e-6)))
+    return (np.fft.irfft(np.fft.rfft(x)[: m // 2 + 1], m) * (m / len(x))).astype(np.float32)
+
+
+def room_echo(x, snr_db=15, seed=0):
+    """Three reflections (12, 31, 67 ms) plus noise: roughly the echo level of
+    the first live test's room."""
+    y = x.astype(np.float64).copy()
+    for delay_ms, gain in ((12, 0.5), (31, 0.3), (67, 0.15)):
+        d = SAMPLE_RATE * delay_ms // 1000
+        y[d:] += gain * x[:-d]
+    return awgn(y.astype(np.float32), snr_db, seed)
+
+
+@pytest.mark.parametrize("ppm", [-600, -263, 263, 600])
+@pytest.mark.parametrize("name", ["baseline", "ultrasonic-fast-light"])
+def test_long_frames_survive_clock_drift_and_echo(name, ppm):
+    profile = phy.parse_profile(name)
+    f = frame(np.random.default_rng(abs(ppm)).bytes(MAX_BODY))   # 63 s at baseline
+    assert phy.demodulate(room_echo(clock_skew(phy.modulate(f, profile), ppm)), profile) == f
+
+
+def test_a_fixed_symbol_grid_would_fail_at_263_ppm():
+    """Why SymbolReader exists: without tracking, a full baseline frame drifts
+    ~200 samples (40% of a symbol) by the end and the body is garbage."""
+    f = frame(np.random.default_rng(1).bytes(MAX_BODY))
+    audio = phy.as_audio(clock_skew(phy.modulate(f, BASELINE_PROFILE), 263))
+    tones = phy.tones_for(BASELINE_PROFILE)
+    start = phy.locate_preamble(audio, tones) + 24 * tones.sps
+    bits = phy.frame_bits(f, BASELINE_PROFILE)[24:]
+    e0, e1 = phy.symbol_energies(audio, start, len(bits), BASELINE_PROFILE)
+    assert np.count_nonzero((e1 > e0) != bits) > 0.05 * len(bits)
+    e0, e1 = phy.SymbolReader(audio, start, tones).energies(len(bits))
+    assert np.count_nonzero((e1 > e0) != bits) == 0
+
+
+def test_symbol_reader_does_not_wander_on_a_constant_tone():
+    """A long run of one symbol carries no timing information; the grid must stay put."""
+    tones = phy.tones_for(BASELINE_PROFILE)
+    audio = phy.as_audio(awgn(phy.waveform(np.zeros(2000, np.uint8), BASELINE_PROFILE), 0))
+    reader = phy.SymbolReader(audio, 0, tones)
+    reader.energies(1990)
+    assert abs(reader.position - 1990 * tones.sps) <= 2 * reader.max_shift
+
+
+def test_v1_demod_follows_clock_drift():
+    f = frame(np.random.default_rng(2).bytes(MAX_BODY))   # 41 s
+    for ppm in (-400, 400):
+        assert demod.demodulate(clock_skew(modem.modulate(f), ppm)) == f
