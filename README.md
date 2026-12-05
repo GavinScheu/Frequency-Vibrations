@@ -7,9 +7,7 @@ send.py:    encrypt → frame → modulate → WAV / speaker
 receive.py: mic / WAV → demodulate → deframe → decrypt → print
 ```
 
-The full design, interfaces and task split are in [`Encrypted Audio Text Transmission Team Task Plan.md`](Encrypted%20Audio%20Text%20Transmission%20Team%20Task%20Plan.md).
-
-**V2 is in progress** — the one-shot text channel above is now "classic mode", and a transport layer adds **encrypted file transfer with loss recovery** (fragmentation, reassembly, selective-repeat ARQ over a reverse audio channel). See the [V2 plan](Encrypted%20Audio%20Text%20Transmission%20V2%20Team%20Task%20Plan.md) and [V2: encrypted file transfer](#v2-encrypted-file-transfer-fragmentation--arq) below. **If you are a teammate about to start V2 work, read [Heads-up for teammates](#heads-up-for-teammates-v2-transport) first** — some shared pieces (`common.py`, a new `aead.py`) now exist that your role builds against.
+That one-shot text channel is **classic mode**. V2 builds a two-way session on top of it: a password handshake (SPAKE2) instead of a copied key file, a channel probe that picks the tone pair, symbol rate and Reed–Solomon strength, and **encrypted file transfer** with fragmentation and selective-repeat ARQ over a reverse audio channel. See [V2: password sessions and file transfer](#v2-password-sessions-and-file-transfer).
 
 ## Install
 
@@ -86,31 +84,53 @@ python receive.py --password  /  python send.py "hi" --password   # same flow fo
 - `$FV_PASSWORD` supplies the password non-interactively (scripts, tests).
 - **No hardware:** `python sendfile.py photo.png --password --self-test out.png [--loss 0.3]`
   runs both ends in-process through the real modem and the same session code.
+- `--save-captures DIR` writes every captured transmission to a WAV for debugging
+  (these contain room audio; the folder is git-ignored).
 
 The live protocol is `session.py`. Turns end on silence (3 s); each side listens
 on its negotiated profile and on the baseline, and replies in whichever profile
 it last heard, so a lost probe reply can't strand the two ends. Each fragment
 carries up to 475 bytes; one session handles files up to ~1.75 MB.
 
-> **Over the air is not yet validated (M4).** Every protocol path, including
-> lost handshake, probe, reply and ACK messages, is tested in loopback
-> (`tests/test_session.py`, `tests/test_cli_v2.py`); `AudioLink`'s sounddevice
-> plumbing and the probe thresholds still need a two-machine run.
+### Live testing
 
-## Heads-up for teammates (V2 transport)
+A two-machine run (Mac ↔ Windows) completed the full session: the handshake,
+the data fragments and the ACK all decoded with zero Reed–Solomon corrections.
+These live-test fixes got it there:
 
-Role 3 (transport) has landed the Step 0 **frame-type field + fragment header** and the transport layer. Before you start your V2 work:
+- **Clock drift:** two sound cards never run at exactly the same rate (263 ppm
+  measured). `phy.SymbolReader` re-aligns its symbol grid every few symbols
+  instead of using a fixed grid, which drifted off after a few seconds.
+- **Lost audio buffers:** a dropped or zero-filled driver buffer shifts the
+  frame by one symbol. `phy` tries the ±1-symbol repairs and keeps the one that
+  decodes; a frame that slips twice fails RS and is resent.
+- **Gate:** the noise floor comes from the quieter blocks of the calibration
+  second (20th percentile), with hysteresis so a capture doesn't close on a
+  brief dip.
+- **Listen before talk:** a side waits for 0.5 s of quiet before transmitting,
+  so it never talks over the tail of a reply it gave up on.
+- **Glitch reports:** each capture line notes input overflows and zero-filled
+  gaps from the audio driver.
+- **Receiver end:** the file is written as soon as it reassembles (not after the
+  wait for resends), and noise after the final ACK, such as a bump on the desk,
+  no longer triggers a second ACK.
+- **Loopback tests** time out on idle time only, so a slow CPU on the other end
+  can't fail them.
 
-- **`common.py` has new, purely additive constants** — a `FrameType` enum, the transport-header sizes, `FRAGMENT_PAYLOAD_BYTES`, `MAX_FRAGMENTS`, the ARQ tuning values, and `TransportError`/`ReassemblyError`. **Nothing V1 changed.** Import the new names; never copy a number into your own file.
-- **The frame-type field (`common.FrameType`) reserves values for everyone:**
-  - **Role 1 (Gavin):** send PAKE handshake messages as `CONTROL_HANDSHAKE` frames.
-  - **Role 2 (Julia):** use `CONTROL_PROBE` / `CONTROL_PROBE_REPLY` for the channel probe.
-  - These values are *proposed* — if you want them changed, say so at Step 0 and change them in this one place **before** you build against them.
-- **Binary crypto is in a new `aead.py`, not `crypto.py`.** `encrypt_bytes` / `decrypt_bytes` are the bytes-in/out AES-256-GCM used per fragment. **Role 1: keep editing `crypto.py` freely** for PAKE/HKDF — transport does not touch it, so no merge conflict. Once you derive a session key it flows into both `aead` and `crypto` as the `key: bytes` argument; nothing else changes. We can fold `aead.py` into `crypto.py` after both branches merge if you'd prefer one home.
-- **Confirm the fragment budget, Role 2:** a fragment carries ≤ 475 payload bytes (`MAX_PLAINTEXT` 484 − the 9-byte transport header). FEC sits *between framing and modulation*, so it shouldn't shrink this byte budget — but confirm before relying on it, since the fragment header is "confirmed by Role 2 once FEC overhead is accounted for" per the plan.
-- **New files only — no collisions with your work:** `transport.py`, `aead.py`, `sendfile.py`, `recvfile.py`, `tests/test_transport.py`. V1 `send.py` / `receive.py` (classic mode) are untouched, so Role 1's handshake edits to them won't conflict. Classic mode stays available for Role 4's detector comparison and the simplest demo.
+The probe thresholds in `probe.py` still come from simulation; retune them from
+more live runs.
 
-### Role 1: PAKE session keys
+## V2 internals
+
+V2 adds new modules and leaves the V1 files alone: `transport.py`
+(fragmentation, reassembly, ARQ), `aead.py` (bytes-in/out AES-256-GCM per
+fragment), `fec.py`, `phy.py` and `probe.py` (PHY), `session.py` (live
+protocol), and the `sendfile.py`/`recvfile.py` CLIs. The new constants in
+`common.py` are additive, so classic mode, `reference.wav` and the detector
+comparison in `detection_eval/` are unchanged. Import constants from
+`common.py` rather than copying the numbers.
+
+### PAKE session keys
 
 `crypto.py` provides a SPAKE2-based password-authenticated exchange plus
 HKDF-SHA-256 session-key derivation:
@@ -137,7 +157,7 @@ session key. The key is passed directly to `aead.encrypt_bytes` and
 `aead.decrypt_bytes`; it is not persisted or printed. `session.py` carries the
 messages over audio (wire format: `HandshakeStep` in `common.py`).
 
-### Role 2: PHY — FEC, interleaving, adaptive modulation
+### PHY: FEC, interleaving, adaptive modulation
 
 New modules, with V1 `modem.py`/`demod.py` left untouched: `fec.py`
 (Reed–Solomon via `reedsolo` + byte interleaving), `phy.py` (FSK at any
@@ -171,9 +191,9 @@ frame_bytes = phy.demodulate(samples, agreed)                 # raises FecError 
   clean → `ultrasonic-fast-light`; −8 dB → fast + STRONG; ultrasonic filtered
   out → `audible-fast-light`; −16 dB or worse → baseline.
 - **CLIs:** `sendfile.py`/`recvfile.py --phy auto|classic|baseline|<name>`
-  (default `classic`). `--phy auto --self-test` negotiates and transfers in-process.
+  (default `auto`). `--phy auto --self-test` negotiates and transfers in-process.
 - **Thresholds** in `probe.py` (`CLEAN_CONTRAST_DB`, `USABLE_CONTRAST_DB`,
-  `USABLE_BER`) come from simulation; retune them from the M4 runs.
+  `USABLE_BER`) come from simulation; retune them from live runs.
 
 ## Agreed constants (`common.py`)
 
@@ -189,7 +209,7 @@ frame_bytes = phy.demodulate(samples, agreed)                 # raises FecError 
 
 The message `hi` gives a 34-byte frame, about 3 s of tones; a 100-character message takes about 11 s.
 
-### V2 transport (`common.py`, additive — Role 3)
+### V2 transport (`common.py`, additive)
 
 | Constant | Value | Why |
 | --- | --- | --- |
