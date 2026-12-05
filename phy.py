@@ -39,7 +39,7 @@ _PREAMBLE_SYMBOLS = len(_KNOWN_BITS)
 
 
 @dataclass(frozen=True)
-class _Tones:
+class Tones:
     """DFT reference vectors for one tone pair at one symbol length."""
 
     sps: int
@@ -50,16 +50,19 @@ class _Tones:
         return np.abs(windows @ self.ref0), np.abs(windows @ self.ref1)
 
 
+def make_tones(f0: float, f1: float, sps: int) -> Tones:
+    n = np.arange(sps)
+    return Tones(sps, np.exp(-2j * np.pi * f0 * n / FS), np.exp(-2j * np.pi * f1 * n / FS))
+
+
 @lru_cache(maxsize=None)
-def _tones(tone_pair: TonePair, rate: SymbolRate) -> _Tones:
+def _tones(tone_pair: TonePair, rate: SymbolRate) -> Tones:
     profile = PhyProfile(tone_pair, rate, FecLevel.NONE)
-    f0, f1 = profile.tones
-    n = np.arange(profile.samples_per_symbol)
-    return _Tones(
-        profile.samples_per_symbol,
-        np.exp(-2j * np.pi * f0 * n / FS),
-        np.exp(-2j * np.pi * f1 * n / FS),
-    )
+    return make_tones(*profile.tones, profile.samples_per_symbol)
+
+
+def tones_for(profile: PhyProfile) -> Tones:
+    return _tones(profile.tone_pair, profile.rate)
 
 
 # --------------------------------------------------------------------------- #
@@ -122,7 +125,11 @@ def as_audio(samples) -> np.ndarray:
 
 def find_preamble(audio: np.ndarray, profile: PhyProfile, start: int = 0, stop: int | None = None) -> int:
     """Sample index of the best preamble + sync match in audio[start:stop]."""
-    tones = _tones(profile.tone_pair, profile.rate)
+    return locate_preamble(audio, _tones(profile.tone_pair, profile.rate), start, stop)
+
+
+def locate_preamble(audio: np.ndarray, tones: Tones, start: int = 0, stop: int | None = None) -> int:
+    """find_preamble for any tone pair and symbol length (demod.py uses this too)."""
     sps = tones.sps
     segment = audio[max(0, start):stop]
     offset = max(0, start)
@@ -172,9 +179,69 @@ def symbol_energies(audio: np.ndarray, start: int, count: int, profile: PhyProfi
     return tones.energies(sliding_window_view(audio[start:end], tones.sps)[::tones.sps])
 
 
-def _read_bytes(audio: np.ndarray, start: int, count: int, profile: PhyProfile) -> bytes:
-    e0, e1 = symbol_energies(audio, start, count * 8, profile)
-    return np.packbits((e1 > e0).astype(np.uint8)).tobytes()
+class SymbolReader:
+    """Reads consecutive symbols from ``start``, following clock drift.
+
+    The two machines' sound cards never run at exactly the same rate; 250 ppm
+    is normal (measured 263 ppm in the first Mac/Windows test). That moves the
+    symbol boundaries 0.12 samples per 480-sample symbol: a quarter of a symbol
+    after about 1000 symbols, so a fixed grid fails on anything longer than a
+    few seconds. Every BLOCK symbols the reader tries small shifts of its grid
+    and keeps the one where the symbols are most clearly one tone or the other
+    (largest sum of |e1 - e0|; windows that straddle two symbols score lower).
+    A shift is taken only when it beats staying put by MIN_GAIN, so a run of
+    identical symbols, which carries no timing information, can't make the grid
+    wander on noise.
+    """
+
+    BLOCK = 32
+    MIN_GAIN = 0.01
+
+    def __init__(self, audio: np.ndarray, start: int, tones: Tones):
+        self.audio, self.tones = audio, tones
+        self.pos = float(start)
+        self.max_shift = max(2, tones.sps // 40)   # covers ~750 ppm per block
+        self._windows = sliding_window_view(audio, tones.sps)
+
+    @property
+    def position(self) -> int:
+        """Sample index just past the last symbol read."""
+        return int(round(self.pos))
+
+    def _starts(self, at: float, n: int) -> np.ndarray:
+        return np.rint(at + np.arange(n) * self.tones.sps).astype(np.intp)
+
+    def _fits(self, starts: np.ndarray) -> bool:
+        return starts[0] >= 0 and starts[-1] < len(self._windows)
+
+    def energies(self, count: int) -> tuple[np.ndarray, np.ndarray]:
+        out0, out1 = [], []
+        while count > 0:
+            n = min(self.BLOCK, count)
+            if not self._fits(self._starts(self.pos, n)):
+                raise DemodulationError("recording ended before the frame was complete")
+            shift = self._best_shift(n)
+            self.pos += shift
+            e0, e1 = self.tones.energies(self._windows[self._starts(self.pos, n)])
+            out0.append(e0)
+            out1.append(e1)
+            self.pos += n * self.tones.sps
+            count -= n
+        return np.concatenate(out0), np.concatenate(out1)
+
+    def _best_shift(self, n: int) -> int:
+        shifts = [d for d in range(-self.max_shift, self.max_shift + 1)
+                  if self._fits(self._starts(self.pos + d, n))]
+        starts = np.concatenate([self._starts(self.pos + d, n) for d in shifts])
+        e0, e1 = self.tones.energies(self._windows[starts])
+        score = np.abs(e1 - e0).reshape(len(shifts), n).sum(axis=1)
+        here = score[shifts.index(0)]
+        best = int(np.argmax(score))
+        return shifts[best] if score[best] > here * (1 + self.MIN_GAIN) else 0
+
+    def read_bytes(self, count: int) -> bytes:
+        e0, e1 = self.energies(count * 8)
+        return np.packbits((e1 > e0).astype(np.uint8)).tobytes()
 
 
 @dataclass(frozen=True)
@@ -182,6 +249,7 @@ class Reception:
     frame: bytes        # header + body, FEC-corrected
     end: int            # sample index just past the frame's last symbol
     corrected: int      # bytes Reed-Solomon repaired (always 0 for FecLevel.NONE)
+    slip: int = 0       # +1: an extra symbol was dropped, -1: a lost one restored
 
 
 def receive(samples, profile: PhyProfile = BASELINE_PROFILE, *, start: int = 0) -> Reception:
@@ -191,17 +259,63 @@ def receive(samples, profile: PhyProfile = BASELINE_PROFILE, *, start: int = 0) 
     (uncorrectable) or FramingError (bad header after correction).
     """
     audio = as_audio(samples)
-    sps = profile.samples_per_symbol
-    pos = find_preamble(audio, profile, start) + _PREAMBLE_SYMBOLS * sps
+    tones = _tones(profile.tone_pair, profile.rate)
+    reader = SymbolReader(audio, locate_preamble(audio, tones, start) + _PREAMBLE_SYMBOLS * tones.sps, tones)
 
     h = fec.header_coded_bytes(profile.fec)
-    header, fixed_h = fec.decode_header(_read_bytes(audio, pos, h, profile), profile.fec)
+    header, fixed_h = fec.decode_header(reader.read_bytes(h), profile.fec)
     length = parse_header(header)
-    pos += h * 8 * sps
 
     n = fec.body_coded_bytes(length, profile.fec)
-    body, fixed_b = fec.decode_body(_read_bytes(audio, pos, n, profile), length, profile.fec)
-    return Reception(header + body, pos + n * 8 * sps, fixed_h + fixed_b)
+    e0, e1 = reader.energies(8 * n)
+    bits = (e1 > e0).astype(np.uint8)
+    end = reader.position
+    try:
+        body, fixed_b = fec.decode_body(np.packbits(bits).tobytes(), length, profile.fec)
+        return Reception(header + body, end, fixed_h + fixed_b)
+    except FramingError:  # FecError
+        if profile.fec == FecLevel.NONE:
+            raise
+    try:
+        e0, e1 = reader.energies(8)   # the symbols just past the frame, for a dropped extra one
+        bits = np.concatenate([bits, (e1 > e0).astype(np.uint8)])
+    except DemodulationError:
+        pass
+    body, fixed_b, slip = _repair_slip(bits, n, length, profile.fec)
+    return Reception(header + body, end + slip * tones.sps, fixed_h + fixed_b, slip)
+
+
+def _repair_slip(bits: np.ndarray, n: int, length: int, level: FecLevel) -> tuple[bytes, int, int]:
+    """Decode a body whose symbol stream gained or lost one whole symbol.
+
+    Live captures on Windows lost or zero-filled single 10 ms audio buffers.
+    At the baseline rate that is exactly one symbol, and every tone has whole
+    cycles per symbol, so the bits after it stay crisp but shifted by one;
+    SymbolReader can't see it and every RS block fails. Re-aligning at each
+    byte boundary in turn (dropping one symbol, or restoring a lost one as a
+    0) leaves one bad byte, which RS corrects. Boundaries a little before the
+    true slip also decode, but by spending RS capacity on the bytes in
+    between, so the one needing the fewest corrections wins. A wrong guess
+    fails RS; a frame that slipped twice still raises FecError and is resent
+    by ARQ. A miscorrection would still fail the AES-GCM tag.
+    """
+    best, last = None, None
+    for j in range(n):
+        p = 8 * j
+        candidates = [(-1, np.insert(bits, p, 0))]
+        if len(bits) > 8 * n:
+            candidates.insert(0, (1, np.delete(bits, p)))
+        for slip, shifted in candidates:
+            try:
+                body, fixed = fec.decode_body(np.packbits(shifted[:8 * n]).tobytes(), length, level)
+            except FramingError as e:
+                last = e
+                continue
+            if best is None or fixed < best[1]:
+                best = (body, fixed, slip)
+    if best is None:
+        raise last
+    return best
 
 
 def demodulate(samples, profile: PhyProfile = BASELINE_PROFILE) -> bytes:

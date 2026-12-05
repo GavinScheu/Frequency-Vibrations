@@ -35,6 +35,8 @@ def add_session_args(ap: argparse.ArgumentParser) -> None:
                     help="auto (default: negotiate with the channel probe) or a fixed profile "
                          "such as classic, baseline, ultrasonic-fast-light")
     ap.add_argument("--device", type=int, default=None, help="sounddevice device index")
+    ap.add_argument("--save-captures", metavar="DIR",
+                    help="save every captured transmission as a WAV in DIR (debugging; contains room audio)")
 
 
 def session_options(args):
@@ -85,7 +87,7 @@ def main(argv=None) -> int:
             print(f"[self-test ok] {len(received)} bytes round-tripped (loss={args.loss}) -> {args.self_test}")
             return 0
 
-        with session.AudioLink(device=args.device) as link:
+        with session.AudioLink(device=args.device, save_dir=args.save_captures) as link:
             s = session.initiate(link, password, key=key, profile=profile)
             print(f"phy {phy.profile_name(s.profile)} ({s.profile.net_bit_rate:.0f} bit/s net)")
             if not session.send_file(link, s, data, log=print):

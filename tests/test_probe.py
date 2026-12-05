@@ -156,3 +156,11 @@ def test_choose_profile_policy():
     assert probe.choose_profile([m(A, F, 0, 40), m(U, F, 3, 12)]) == PhyProfile(A, F, FecLevel.LIGHT)
     # too many errors anywhere -> baseline
     assert probe.choose_profile([m(A, S, 20, 9), m(U, F, 50, 5)]) == BASELINE_PROFILE
+
+
+def test_probe_still_negotiates_fast_and_quiet_under_clock_drift():
+    from tests.test_phy import clock_skew
+
+    def skewed(x):
+        return clock_skew(x, 400)
+    assert probe.negotiate(KEY, skewed, skewed) == (FASTEST_QUIETEST, FASTEST_QUIETEST)

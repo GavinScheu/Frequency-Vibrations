@@ -20,10 +20,12 @@ into transmissions by an energy gate; LoopbackLink does it with queues, so the
 exact same protocol code runs end to end in tests with no hardware.
 
 Turn-taking is silence-based: a side has finished its turn once nothing new
-starts for ``timing.end_of_turn`` seconds. Every reply is sent in the profile
-the last frame arrived in, and every side listens on its session profile and
-on BASELINE_PROFILE, so a lost probe reply can't strand the two ends on
-different settings.
+starts for ``timing.end_of_turn`` seconds. The probe only measures the
+initiator -> responder direction, so only that direction uses the negotiated
+profile; everything the responder sends back (ACK/NAK) goes at
+BASELINE_PROFILE, because the reverse path (the other machine's speaker) was
+never measured. Every side listens on its session profile and on the
+baseline, so a lost probe reply can't strand the two ends either.
 """
 
 import collections
@@ -113,10 +115,72 @@ class LoopbackLink:
             self.outbox.put(heard)
 
     def capture(self, timeout: float):
-        try:
-            return self.inbox.get(timeout=timeout)
-        except queue.Empty:
-            return None
+        """The next transmission, or None after ``timeout`` seconds of idle time.
+
+        Over the air the timeouts cover silence; here they would also cover the
+        other thread's demodulation, so a slow machine timed out where a fast
+        one didn't (Windows run of the suite). Wall time during which the
+        process was busy on the CPU is therefore not counted.
+        """
+        idle, wall, cpu = 0.0, time.monotonic(), time.process_time()
+        while True:
+            try:
+                return self.inbox.get(timeout=min(0.05, max(timeout - idle, 0.001)))
+            except queue.Empty:
+                pass
+            now_wall, now_cpu = time.monotonic(), time.process_time()
+            idle += max(0.0, (now_wall - wall) - (now_cpu - cpu))
+            wall, cpu = now_wall, now_cpu
+            if idle >= timeout:
+                return None
+
+
+def rms(block: np.ndarray) -> float:
+    return float(np.sqrt(np.mean(block ** 2))) if len(block) else 0.0
+
+
+GATE_LOW_HZ = 1000  # every tone we send is >= 2000 Hz
+
+
+def band_level(block: np.ndarray) -> float:
+    """RMS of the block above GATE_LOW_HZ. Bumps, footsteps and speech rumble
+    live below it (a handled laptop in the third live test was 76% < 500 Hz),
+    so they can't open the gate or hold it open."""
+    n = len(block)
+    if not n:
+        return 0.0
+    window = np.hanning(n)  # without it a loud low tone leaks ~3% of its level upward
+    spectrum = np.fft.rfft(block * window)
+    spectrum[: int(np.ceil(GATE_LOW_HZ * n / SAMPLE_RATE))] = 0
+    return float(np.sqrt(2 * np.sum(np.abs(spectrum) ** 2) / np.sum(window ** 2) / n))
+
+
+def noise_floor(blocks, percentile: float = 20) -> float:
+    """Room noise level from the quieter blocks of a calibration window.
+
+    A plain average lets one keystroke or cough inflate it: in the first live
+    test the Enter key pushed it from 0.006 to 0.014, the gate opened only at
+    0.043, and a 0.04 reply was cut off after 4 s.
+    """
+    return float(np.percentile([band_level(b) for b in blocks], percentile))
+
+
+def zero_gaps(samples: np.ndarray, level: float, min_run: int = 64, side: int = 240) -> int:
+    """Runs of at least ``min_run`` exactly-zero samples with signal above
+    ``level`` (rms) on both sides. The audio driver produces those when it
+    zero-fills a lost buffer mid-transmission (seen on Windows: 480 zeros, one
+    whole symbol at the baseline rate). Quiet room audio can also quantize to
+    long zero runs, but not in the middle of a transmission."""
+    x = np.asarray(samples, dtype=np.float64)
+    zero = np.concatenate([[False], x == 0, [False]])
+    edges = np.flatnonzero(np.diff(zero.astype(np.int8)))
+    count = 0
+    for start, stop in zip(edges[::2], edges[1::2]):
+        if stop - start >= min_run:
+            before, after = x[max(0, start - side):start], x[stop:stop + side]
+            if len(before) and len(after) and min(rms(before), rms(after)) > level:
+                count += 1
+    return count
 
 
 class Gate:
@@ -124,12 +188,15 @@ class Gate:
 
     feed(block) returns a finished transmission's samples (including a short
     pre-roll so the opening isn't clipped), or None while idle or mid-transmission.
-    Bursts with less than ``min_hot_seconds`` of signal are discarded as clicks.
+    A transmission opens above ``threshold`` but stays open down to
+    ``threshold * release``, so a signal hovering near the threshold isn't cut
+    in pieces. Bursts with less than ``min_hot_seconds`` of signal are
+    discarded as clicks.
     """
 
     def __init__(self, threshold: float, hang_seconds=0.8, max_seconds=75.0,
-                 preroll_seconds=0.3, min_hot_seconds=0.15):
-        self.threshold = threshold
+                 preroll_seconds=0.3, min_hot_seconds=0.15, release=0.6):
+        self.threshold, self.release = threshold, release
         self.hang, self.max, self.min_hot = hang_seconds, max_seconds, min_hot_seconds
         self.preroll_seconds = preroll_seconds
         self.reset()
@@ -146,7 +213,8 @@ class Gate:
 
     def feed(self, block: np.ndarray):
         seconds = len(block) / SAMPLE_RATE
-        hot = float(np.sqrt(np.mean(block ** 2))) > self.threshold if len(block) else False
+        level = band_level(block)
+        hot = level > (self.threshold * self.release if self._working else self.threshold)
 
         if not self._working:
             if not hot:
@@ -180,19 +248,26 @@ class AudioLink:
 
     The mic is muted while we transmit, so a side never captures its own
     playback; capture() reads the stream through a Gate calibrated on the
-    first second of room noise.
+    first second of room noise. Before transmitting, it waits until the
+    channel has been quiet for QUIET_BEFORE_TALK seconds, so a side that
+    gave up on a garbled reply can't start talking over the rest of it.
     """
 
     BLOCKSIZE = 1024
     GATE_MULTIPLIER = 3.0
     GATE_MIN_RMS = 1e-3
+    QUIET_BEFORE_TALK = 0.5
 
-    def __init__(self, device=None, timing=AUDIO_TIMING, gap_seconds=TURN_GAP_SECONDS, verbose=True):
+    def __init__(self, device=None, timing=AUDIO_TIMING, gap_seconds=TURN_GAP_SECONDS, verbose=True,
+                 save_dir=None):
         self.device, self.timing, self.gap, self.verbose = device, timing, gap_seconds, verbose
+        self.save_dir = save_dir
+        self._saved = 0
         self._q: "queue.Queue[np.ndarray]" = queue.Queue()
         self._muted = False
         self._stream = None
         self.gate = None
+        self._overflows = 0
 
     def __enter__(self):
         import sounddevice as sd
@@ -202,12 +277,17 @@ class AudioLink:
                                       callback=self._callback)
         self._stream.start()
         room = [self._q.get(timeout=2.0) for _ in range(int(SAMPLE_RATE / self.BLOCKSIZE))]
-        floor = max(float(np.sqrt(np.mean(np.concatenate(room) ** 2))), self.GATE_MIN_RMS)
+        floor = max(noise_floor(room), self.GATE_MIN_RMS)
         max_seconds = max(phy.max_frame_seconds(BASELINE_PROFILE), probe.probe_seconds()) + 5
         self.gate = Gate(floor * self.GATE_MULTIPLIER, max_seconds=max_seconds)
-        if self.verbose:
-            print(f"[audio] noise floor rms={floor:.5f}, gate={self.gate.threshold:.5f}")
+        if self.save_dir:
+            os.makedirs(self.save_dir, exist_ok=True)
+        self.log(f"[audio] noise floor rms={floor:.5f}, gate={self.gate.threshold:.5f}")
         return self
+
+    def log(self, message: str) -> None:
+        if self.verbose:
+            print(f"{time.strftime('%H:%M:%S')} {message}", flush=True)
 
     def __exit__(self, *exc):
         if self._stream is not None:
@@ -216,12 +296,16 @@ class AudioLink:
             self._stream = None
 
     def _callback(self, indata, frames, time_info, status):
+        if status.input_overflow:
+            self._overflows += 1
         if not self._muted:
             self._q.put(indata[:, 0].copy())
 
     def transmit(self, samples: np.ndarray) -> None:
         import sounddevice as sd
 
+        self._wait_for_quiet()
+        self.log(f"[transmit] {len(samples) / SAMPLE_RATE:.1f} s")
         self._muted = True
         try:
             sd.play(np.asarray(samples, dtype=np.float32), SAMPLE_RATE, device=self.device)
@@ -233,6 +317,22 @@ class AudioLink:
             self.gate.reset()
             self._muted = False
 
+    def _wait_for_quiet(self) -> None:
+        """Listen before talk: return once QUIET_BEFORE_TALK seconds in a row
+        stay under the gate threshold (or after gate.max seconds regardless)."""
+        quiet, start = 0.0, time.monotonic()
+        while quiet < self.QUIET_BEFORE_TALK and time.monotonic() - start < self.gate.max:
+            try:
+                block = self._q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            seconds = len(block) / SAMPLE_RATE
+            quiet = quiet + seconds if band_level(block) <= self.gate.threshold else 0.0
+        waited = time.monotonic() - start
+        if waited > self.QUIET_BEFORE_TALK + 0.25:
+            self.log(f"[wait] channel busy; waited {waited:.1f} s for quiet")
+        self.gate.reset()
+
     def capture(self, timeout: float):
         deadline = time.monotonic() + timeout
         while True:
@@ -243,9 +343,28 @@ class AudioLink:
             if block is not None:
                 samples = self.gate.feed(block)
                 if samples is not None:
+                    self._report(samples)
                     return samples
             if not self.gate.active and time.monotonic() >= deadline:
                 return None
+
+    def _report(self, samples: np.ndarray) -> None:
+        peak, level = float(np.max(np.abs(samples))), float(np.sqrt(np.mean(samples ** 2)))
+        note = f"[capture] {len(samples) / SAMPLE_RATE:.1f} s, rms={level:.4f}, peak={peak:.2f}"
+        if peak >= 0.99:
+            note += "  (CLIPPING: turn the sender's volume or this mic's input down)"
+        gaps = zero_gaps(samples, self.gate.threshold)
+        overflows, self._overflows = self._overflows, 0
+        if gaps or overflows:
+            note += f"  (AUDIO GLITCH: {overflows} input overflow(s), {gaps} zero-filled gap(s))"
+        if self.save_dir:
+            from modem import write_wav
+
+            self._saved += 1
+            path = os.path.join(self.save_dir, f"{self._saved:03d}-{time.strftime('%H%M%S')}.wav")
+            write_wav(path, samples)
+            note += f" -> {path}"
+        self.log(note)
 
 
 # --------------------------------------------------------------------------- #
@@ -269,9 +388,17 @@ def listen(link, timeout: float, profiles) -> Heard | None:
         return None
     try:
         frame_bytes, profile = phy.demodulate_any(samples, profiles)
-    except (DemodulationError, FramingError):
+    except (DemodulationError, FramingError) as e:
+        _log(link, f"  could not decode ({e})")
         return Heard(None, None, samples)
+    _log(link, f"  decoded a {len(frame_bytes)}-byte frame at {phy.profile_name(profile)}")
     return Heard(frame_bytes, profile, samples)
+
+
+def _log(link, message: str) -> None:
+    log = getattr(link, "log", None)
+    if log is not None:
+        log(message)
 
 
 # --------------------------------------------------------------------------- #
@@ -338,6 +465,7 @@ class _Replay:
     def __init__(self, link, samples):
         self._link, self._samples = link, samples
         self.timing = link.timing
+        self.log = getattr(link, "log", None)
 
     def transmit(self, samples):
         self._link.transmit(samples)
@@ -398,11 +526,13 @@ def respond(link, password: str | None = None, *, key: bytes | None = None,
 
 def _initiator_handshake(link, password) -> bytes:
     _check_password(password)
-    for _ in range(HANDSHAKE_ATTEMPTS):
+    for attempt in range(1, HANDSHAKE_ATTEMPTS + 1):
+        _log(link, f"[handshake] attempt {attempt}/{HANDSHAKE_ATTEMPTS}: sending our share")
         pake = begin_pake(password)
         send_frame(link, handshake_frame(HandshakeStep.INITIATOR_SHARE, pake.start()), BASELINE_PROFILE)
         reply = _try_handshake(listen(link, link.timing.reply, [BASELINE_PROFILE]))
         if reply is None or reply[0] != HandshakeStep.RESPONDER_SHARE:
+            _log(link, "[handshake] no usable reply")
             continue  # lost or garbled: start over with a fresh session id
         payload = reply[1]
         share, their_confirmation = payload[:-PAKE_CONFIRMATION_BYTES], payload[-PAKE_CONFIRMATION_BYTES:]
@@ -412,6 +542,7 @@ def _initiator_handshake(link, password) -> bytes:
         except PakeError:
             send_frame(link, handshake_frame(HandshakeStep.ABORT, b""), BASELINE_PROFILE)
             raise
+        _log(link, "[handshake] password confirmed; sending our confirmation")
         send_frame(link, handshake_frame(HandshakeStep.INITIATOR_CONFIRM, result.confirmation),
                    BASELINE_PROFILE)
         return result.session_key
@@ -434,6 +565,7 @@ def _responder_handshake(link, password):
         if message is not None:
             step, payload = message
             if step == HandshakeStep.INITIATOR_SHARE:
+                _log(link, "[handshake] got the sender's share; replying")
                 pake = respond_pake(password, payload)      # (re)start on every new share
                 share = pake.start()
                 result = pake.finish(payload)
@@ -443,9 +575,12 @@ def _responder_handshake(link, password):
                 limit = waited + HANDSHAKE_ATTEMPTS * link.timing.reply
             elif step == HandshakeStep.INITIATOR_CONFIRM and pake is not None:
                 pake.verify_confirmation(payload)           # PakeError on a wrong password
+                _log(link, "[handshake] password confirmed")
                 return key, link
             elif step == HandshakeStep.ABORT and pake is not None:
                 raise PakeError("the other side rejected the handshake (wrong password?)")
+        elif heard.frame is not None and key is None:
+            _log(link, "[handshake] heard a frame, but not the sender's share")
         elif key is not None and _authenticates(heard, key):
             # Confirmation lost, but this frame is MACed under the session key,
             # which only a holder of the password could produce.
@@ -484,36 +619,58 @@ def send_file(link, session: Session, data: bytes, log=None) -> bool:
     return False
 
 
-def receive_file(link, session: Session, log=None) -> bytes:
+def receive_file(link, session: Session, log=None, on_complete=None) -> bytes:
     """Receive one message, replying with ACK/NAK at the end of each sender turn.
-    Raises TransportError if nothing arrives within timing.first_contact."""
+
+    ``on_complete(data)`` runs the moment every fragment is in, before the
+    wait for resends below, so the caller can save the file even if that wait
+    is interrupted. Raises TransportError if nothing arrives within
+    timing.first_contact.
+    """
     log = log or (lambda msg: None)
     receiver = transport.ArqReceiver(session.key)
-    reply_profile = session.profile
     timing = link.timing
     while True:
         heard = listen(link, timing.end_of_turn if receiver.msg_id is not None else timing.first_contact,
                        session.listen_profiles)
         if heard is not None:
             if heard.frame is not None and receiver.offer(heard.frame):
-                reply_profile = heard.profile
                 log(f"[fragment] total={receiver.reasm.total} missing={len(receiver.reasm.missing())}")
             continue
         if receiver.msg_id is None:
             raise TransportError("no file arrived")
-        send_frame(link, receiver.reply(), reply_profile)  # the sender's turn is over: answer
+        send_frame(link, receiver.reply(), BASELINE_PROFILE)  # the sender's turn is over: answer
         if receiver.complete():
             break
 
-    # The sender may miss our ACK and resend; answer each resend until it goes quiet.
+    data = receiver.data()
+    log(f"[done] received {len(data)} bytes")
+    if on_complete is not None:
+        on_complete(data)
+
+    # The sender may have missed our ACK and resend. Answer only an actual
+    # resent fragment of this message (never noise), a bounded number of times.
     for _ in range(ARQ_MAX_ROUNDS):
-        if listen(link, timing.reply, session.listen_profiles) is None:
+        heard = listen(link, timing.reply, session.listen_profiles)
+        if heard is None:
             break
+        if not _is_resend(heard, receiver):
+            continue
         while listen(link, timing.end_of_turn, session.listen_profiles) is not None:
             pass
-        send_frame(link, receiver.reply(), reply_profile)
-    log(f"[done] received {len(receiver.data())} bytes")
-    return receiver.data()
+        log("[resend] the sender missed our ACK; acknowledging again")
+        send_frame(link, receiver.reply(), BASELINE_PROFILE)
+    return data
+
+
+def _is_resend(heard: Heard, receiver: transport.ArqReceiver) -> bool:
+    if heard.frame is None:
+        return False
+    try:
+        frag = transport.parse_fragment(heard.frame, receiver.key)
+    except (FramingError, DecryptionError, TransportError):
+        return False
+    return frag.frame_type == FrameType.DATA_FRAGMENT and frag.msg_id == receiver.msg_id
 
 
 # --------------------------------------------------------------------------- #

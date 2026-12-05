@@ -32,21 +32,28 @@ def main(argv=None) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 1
 
+    saved = []
+
+    def save(data: bytes) -> None:
+        with open(args.out, "wb") as f:
+            f.write(data)
+        saved.append(len(data))
+        print(f"[saved] {len(data)} bytes to {args.out}; answering any resend for a few seconds")
+
     try:
-        with session.AudioLink(device=args.device) as link:
+        with session.AudioLink(device=args.device, save_dir=args.save_captures) as link:
             print("[listening] waiting for the sender; Ctrl-C to stop")
             s, link = session.respond(link, password, key=key, profile=profile)
             print(f"phy {phy.profile_name(s.profile)}")
-            data = session.receive_file(link, s, log=print)
-        with open(args.out, "wb") as f:
-            f.write(data)
-        print(f"[done] wrote {len(data)} bytes to {args.out}")
+            session.receive_file(link, s, log=print, on_complete=save)
         return 0
     except PakeError:
         print("error: handshake failed (wrong password?)", file=sys.stderr)
     except (TransportError, DecryptionError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
     except KeyboardInterrupt:
+        if saved:
+            return 0  # the file was already written
         print("\n[stopped]", file=sys.stderr)
     return 1
 

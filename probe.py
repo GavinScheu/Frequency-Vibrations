@@ -123,13 +123,12 @@ def _measure(audio: np.ndarray, expected: int, profile: PhyProfile) -> tuple[Mea
     noise_dbfs = float(20 * np.log10(np.sqrt(np.mean(gap ** 2)) + 1e-12)) if len(gap) else -240.0
     try:
         start = phy.find_preamble(audio, profile, expected - _SLACK, expected + _SLACK + length)
-        e0, e1 = phy.symbol_energies(audio, start, len(_SEGMENT_BITS), profile)
+        pattern_start = start + len(phy._KNOWN_BITS) * profile.samples_per_symbol
+        e0, e1 = phy.SymbolReader(audio, pattern_start, phy.tones_for(profile)).energies(PATTERN_BITS)
     except DemodulationError:
         miss = Measurement(profile.tone_pair, profile.rate, False, PATTERN_BITS, 0.0, noise_dbfs)
         return miss, expected + length
 
-    n = len(phy._KNOWN_BITS)
-    e0, e1 = e0[n:], e1[n:]
     bits = (e1 > e0).astype(np.uint8)
     right = np.where(_PATTERN_BITS == 1, e1, e0) ** 2
     wrong = np.where(_PATTERN_BITS == 1, e0, e1) ** 2
